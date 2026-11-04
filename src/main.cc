@@ -766,7 +766,8 @@ int main(int argc, char** argv) {
 
     // ICS import button
     static std::shared_ptr<TextInputWidget> ics_input;
-    ics_input = std::make_shared<TextInputWidget>("/path/to/file.ics");
+    ics_input = std::make_shared<TextInputWidget>("");
+    ics_input->setPlaceholder("/path/to/file.ics");
     ics_input->setFixedSize(200.0f, 0.0f);
 
     static std::shared_ptr<TextWidget> import_status;
@@ -776,7 +777,7 @@ int main(int argc, char** argv) {
     auto import_btn = std::make_shared<ButtonWidget>(
         std::make_shared<TextWidget>("Import .ics", 12.0f),
         []() {
-            if (!g_xbus) return;
+            if (!g_xbus || ics_input->text().empty()) return;
             CalendarImportRequest req{};
             std::strncpy(req.path_, ics_input->text().c_str(),
                          sizeof(req.path_) - 1);
@@ -817,8 +818,7 @@ int main(int argc, char** argv) {
     toolbar->setPadding(6.0f);
     toolbar->setGap(0.0f);
     toolbar->setBackgroundColor(Color{0.14f, 0.14f, 0.16f, 1.0f});
-    toolbar->setFixedSize(0.0f, 44.0f);
-    toolbar->setFlexGrow(1.0f);
+    toolbar->setFixedSize(0.0f, 44.0f);   // (no flex-grow: it would take a share of the window's height)
 
     // ICS import bar
     auto import_bar = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{
@@ -833,7 +833,6 @@ int main(int argc, char** argv) {
     import_bar->setGap(0.0f);
     import_bar->setBackgroundColor(Color{0.11f, 0.11f, 0.13f, 1.0f});
     import_bar->setFixedSize(0.0f, 36.0f);
-    import_bar->setFlexGrow(1.0f);
 
     // ── Content area ──────────────────────────────────────────────────────────
     content_area = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{});
