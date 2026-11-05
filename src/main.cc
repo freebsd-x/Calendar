@@ -6,13 +6,14 @@
 //   • Day view: hourly slot list with event detail rows
 //   • Add Event dialog: title, date, start/end time, description, location, reminder
 //   • Delete events from day view
-//   • iCalendar (.ics) import via file path
+//   • iCalendar (.ics) import through the file picker, or by dropping a file
 //   • EventReminder XBus broadcast → system notification via com.freebsdx.Notification
 //   • com.freebsdx.Calendar XBus service (AddEvent/UpdateEvent/DeleteEvent/ListEvents)
 
 #include "xkit/widget.h"
 #include "xkit/application.h"
 #include "xkit/xbus_client.h"
+#include "xkit/file_dialog.h"
 #include "shared/protocol.h"
 #include <memory>
 #include <string>
@@ -764,37 +765,36 @@ int main(int argc, char** argv) {
     add_btn->setBackgroundColor(Color{0.22f, 0.50f, 0.22f, 1.0f});
     add_btn->setPadding(6.0f);
 
-    // ICS import button
-    static std::shared_ptr<TextInputWidget> ics_input;
-    ics_input = std::make_shared<TextInputWidget>("");
-    ics_input->setPlaceholder("/path/to/file.ics");
-    ics_input->setFixedSize(200.0f, 0.0f);
-
+    // ICS import: the user picks the file, and the service reads that one descriptor.
     static std::shared_ptr<TextWidget> import_status;
     import_status = std::make_shared<TextWidget>("", 11.0f);
     import_status->setColor(Color{0.55f, 0.8f, 0.55f, 1.0f});
 
     auto import_btn = std::make_shared<ButtonWidget>(
-        std::make_shared<TextWidget>("Import .ics", 12.0f),
+        std::make_shared<TextWidget>("Import .ics…", 12.0f),
         []() {
-            if (!g_xbus || ics_input->text().empty()) return;
-            CalendarImportRequest req{};
-            std::strncpy(req.path_, ics_input->text().c_str(),
-                         sizeof(req.path_) - 1);
-            g_xbus->Call("com.freebsdx.Calendar",
-                static_cast<uint32_t>(CalendarOpcode::ImportIcs),
-                {reinterpret_cast<const uint8_t*>(&req), sizeof(req)},
-                [](const XBusMessage& resp) {
-                    if (resp.opcode_ !=
-                        static_cast<uint32_t>(CalendarOpcode::ImportIcs)) return;
-                    CalendarImportResult res{};
-                    std::memcpy(&res, resp.payload_, sizeof(res));
-                    if (import_status)
-                        import_status->setText(
-                            "Imported " + std::to_string(res.imported_) +
-                            " event(s).");
-                    load_events();
-                });
+            if (!g_xbus) return;
+            XFileDialog::pickToOpen(*g_xbus, "Import calendar", "", [](XFileDialog::Picked picked) {
+                if (!g_xbus || !picked.fd) {
+                    if (import_status && !picked.cancelled)
+                        import_status->setText("Couldn't open that file.");
+                    return;
+                }
+                CalendarImportRequest req{};
+                g_xbus->Call("com.freebsdx.Calendar",
+                    static_cast<uint32_t>(CalendarOpcode::ImportIcs),
+                    {reinterpret_cast<const uint8_t*>(&req), sizeof(req)},
+                    [](const XBusMessage& resp) {
+                        CalendarImportResult res{};
+                        std::memcpy(&res, resp.payload_, sizeof(res));
+                        if (import_status)
+                            import_status->setText(res.imported_
+                                ? "Imported " + std::to_string(res.imported_) + " event(s)."
+                                : std::string("No events found in that file."));
+                        load_events();
+                    },
+                    std::move(picked.fd));
+            });
         });
     import_btn->setBackgroundColor(Color{0.20f, 0.35f, 0.55f, 1.0f});
     import_btn->setPadding(6.0f);
@@ -822,8 +822,6 @@ int main(int argc, char** argv) {
 
     // ICS import bar
     auto import_bar = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{
-        ics_input,
-        std::make_shared<Spacer>(6, 0),
         import_btn,
         std::make_shared<Spacer>(8, 0),
         import_status,
