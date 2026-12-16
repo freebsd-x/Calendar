@@ -255,12 +255,21 @@ int main(int argc, char** argv) {
                 int y=0,mo=0,d=0,h=0,mi=0,eh=0,em=0;
                 Date dv = date_picker->value();
                 y = dv.year; mo = dv.month; d = dv.day;
-                std::istringstream ts(time_in->text());
-                ts >> h >> mi;
-                std::istringstream es(etime_in->text());
-                es >> eh >> em;
+                // "09 30", "9:30" or just "9"
+                const auto read_time = [](std::string t, int& hour, int& minute) {
+                    std::replace(t.begin(), t.end(), ':', ' ');
+                    std::istringstream in(t);
+                    minute = 0;
+                    if (!(in >> hour)) return false;
+                    if (in >> std::ws; !in.eof() && !(in >> minute)) return false;
+                    return hour >= 0 && hour < 24 && minute >= 0 && minute < 60;
+                };
+                if (!read_time(time_in->text(), h, mi) || !read_time(etime_in->text(), eh, em)) {
+                    status_lbl->setText("Enter the times as hours and minutes, like 09 30.");
+                    return;
+                }
                 int rem = 0;
-                try { rem = std::stoi(rem_in->text()); } catch(...) {}
+                try { rem = std::clamp(std::stoi(rem_in->text()), 0, 65535); } catch(...) {}
 
                 CalendarEvent req{};
                 req.id_         = existing_id;
