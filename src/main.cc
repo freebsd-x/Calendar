@@ -1,930 +1,626 @@
-// Calendar.xapp — Calendar app for FreeBSD-X
+// Calendar.xapp — the user's events.
 //
-// Features:
-//   • Month view: 7-column grid with event dots per day; click day to switch to day view
-//   • Week view: 7-column × 24-row time grid with event blocks
-//   • Day view: hourly slot list with event detail rows
-//   • Add Event dialog: title, date, start/end time, description, location, reminder
-//   • Delete events from day view
-//   • iCalendar (.ics) import through the file picker, or by dropping a file
-//   • EventReminder XBus broadcast → system notification via com.freebsdx.Notification
-//   • com.freebsdx.Calendar XBus service (AddEvent/UpdateEvent/DeleteEvent/ListEvents)
+// Month, week and day views; click a day for its events. An event has a title, a day and
+// times (or all of the day), a place, notes and a reminder, and can repeat daily, weekly,
+// monthly or yearly; of one that repeats, a single day or all of them can be changed or
+// deleted. The birthdays of people in Contacts are shown too.
+//
+// Calendar files (.ics) are imported (picked, or dropped here) and exported. The compositor
+// keeps the events (com.freebsdx.Calendar) and gives the reminders, whether this is open or not.
 
 #include "xkit/widget.h"
 #include "xkit/application.h"
-#include "xkit/xbus_client.h"
+#include "xkit/dialog.h"
 #include "xkit/file_dialog.h"
+#include "xkit/text_call.h"
+#include "xkit/toast.h"
+#include "xkit/xbus_client.h"
+#include "shared/personal_data.h"
 #include "shared/protocol.h"
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <ctime>
+#include <functional>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <vector>
-#include <cstring>
-#include <cstdlib>
-#include <cstdio>
-#include <ctime>
-#include <algorithm>
-#include <functional>
-#include <sstream>
 
 using namespace fbx::xkit;
 using namespace fbx::shared;
+using personal::dateOf;
+using personal::dayOf;
+using personal::Event;
+using personal::kNoDay;
+using personal::Repeat;
+using personal::weekdayOf;
 
-// ── Calendar helpers ──────────────────────────────────────────────────────────
-// Date math (daysInMonth, firstWeekday — both 0=Sun) comes from xkit/calendar.h;
-// this app used to carry its own copies (leap math + Zeller's congruence).
+namespace {
 
-static const char* kMonthNames[] = {
-    nullptr, "January","February","March","April","May","June",
-    "July","August","September","October","November","December"
-};
-static const char* kDayAbbr[] = {"Sun","Mon","Tue","Wed","Thu","Fri","Sat"};
+constexpr const char* kService = "com.freebsdx.Calendar";
+constexpr const char* kMonthNames[] = {"", "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"};
+constexpr const char* kDayAbbr[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+constexpr Color kGreen{0.22f, 0.50f, 0.22f, 1.0f}, kGrey{0.20f, 0.20f, 0.23f, 1.0f}, kBlue{0.22f, 0.50f, 0.85f, 1.0f}, kRed{0.35f, 0.12f, 0.12f, 1.0f};
 
-// ── Event local model ─────────────────────────────────────────────────────────
+using Widgets = std::vector<std::shared_ptr<Widget>>;
 
-struct CalEvent {
-    uint32_t    id{};
-    uint16_t    year{};
-    uint8_t     month{};
-    uint8_t     day{};
-    uint8_t     hour{};
-    uint8_t     minute{};
-    uint8_t     end_hour{};
-    uint8_t     end_minute{};
-    uint16_t    reminder_min{};
-    uint8_t     all_day{};
-    std::string title;
-    std::string description;
-    std::string location;
+// An event on one of its days: one that repeats is there for each of them.
+struct OnDay {
+    int   day;
+    Event event;
 };
 
-// ── View enum ─────────────────────────────────────────────────────────────────
+int today() {
+    const std::time_t t = std::time(nullptr);
+    std::tm tm{};
+    ::localtime_r(&t, &tm);
+    return dayOf(tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
+}
 
-enum class View { Month, Week, Day };
+std::string clockText(int minutes) {
+    char b[8];
+    std::snprintf(b, sizeof(b), "%02d:%02d", minutes / 60 % 24, minutes % 60);
+    return b;
+}
+// "09:30", "9 30" or just "9"; false if it's none.
+bool readClock(std::string t, int& minutes) {
+    std::replace(t.begin(), t.end(), ':', ' ');
+    std::istringstream in(t);
+    int h = 0, m = 0;
+    if (!(in >> h)) return false;
+    if (in >> std::ws; !in.eof() && !(in >> m)) return false;
+    if (in >> std::ws; !in.eof()) return false;
+    minutes = h * 60 + m;
+    return h >= 0 && h < 24 && m >= 0 && m < 60;
+}
+std::string reminderText(int minutes) {
+    const auto n = [](int v, const char* unit) { return std::to_string(v) + " " + unit + (v == 1 ? "" : "s") + " before"; };
+    return !minutes ? "None" : minutes % 10080 == 0 ? n(minutes / 10080, "week") : minutes % 1440 == 0 ? n(minutes / 1440, "day")
+         : minutes % 60 == 0 ? n(minutes / 60, "hour") : n(minutes, "minute");
+}
 
-// ── App ───────────────────────────────────────────────────────────────────────
+std::shared_ptr<TextWidget> label(const std::string& text, float size, Color color) {
+    auto t = std::make_shared<TextWidget>(text, size);
+    t->setColor(color);
+    return t;
+}
+std::shared_ptr<ButtonWidget> button(const std::string& text, Color color, std::function<void()> done) {
+    auto b = std::make_shared<ButtonWidget>(std::make_shared<TextWidget>(text, 12.0f), std::move(done));
+    b->setBackgroundColor(color);
+    b->setBorderRadius(6.0f);
+    b->setPadding(6.0f);
+    return b;
+}
+// One of seven equal columns, whatever is in it.
+template <typename W>
+std::shared_ptr<W> column(std::shared_ptr<W> w) {
+    w->setFlexGrow(1.0f);
+    w->setFlexBasis(0.0f);
+    return w;
+}
 
-int main(int argc, char** argv) {
-    (void)argc; (void)argv;
+class Calendar {
+public:
+    std::shared_ptr<Widget> build() {
+        day_ = today();
+        title_ = label("", 15.0f, {0.95f, 0.95f, 0.95f, 1.0f});
+        title_->setFlexGrow(1.0f);
+        auto prev = button(" ← ", {0.18f, 0.18f, 0.20f, 1.0f}, [this] { step(-1); });
+        auto next = button(" → ", {0.18f, 0.18f, 0.20f, 1.0f}, [this] { step(1); });
+        prev->setAccessibilityLabel("Previous");
+        next->setAccessibilityLabel("Next");
+        auto toolbar = std::make_shared<FlexRow>(Widgets{
+            prev, next, std::make_shared<Spacer>(4, 0), title_, std::make_shared<Spacer>(4, 0),
+            button("Month", kGrey, [this] { show(View::Month); }), button("Week", kGrey, [this] { show(View::Week); }),
+            button("Day", kGrey, [this] { show(View::Day); }), std::make_shared<Spacer>(8, 0), button("+ Event", kGreen, [this] { add(); })});
+        toolbar->setCrossAxisAlignment(CrossAxisAlignment::Center);
+        toolbar->setPadding(6.0f);
+        toolbar->setGap(4.0f);
+        toolbar->setBackgroundColor(Color{0.14f, 0.14f, 0.16f, 1.0f});
+        toolbar->setFixedSize(0.0f, 44.0f);   // (no flex-grow: it would take a share of the window's height)
 
-    // ── State ─────────────────────────────────────────────────────────────────
-    static std::vector<CalEvent> events;
-    static View   cur_view    = View::Month;
-    static int    cur_year    = 2026;
-    static int    cur_month   = 7;   // 1-based
-    static int    cur_day     = 1;
-    static XBusClient* g_xbus = nullptr;
+        status_ = label("", 11.0f, {0.55f, 0.8f, 0.55f, 1.0f});
+        auto files = std::make_shared<FlexRow>(Widgets{button("Import .ics…", {0.20f, 0.35f, 0.55f, 1.0f}, [this] { pickToImport(); }),
+                                                       button("Export .ics…", {0.20f, 0.35f, 0.55f, 1.0f}, [this] { exportAll(); }), status_});
+        files->setCrossAxisAlignment(CrossAxisAlignment::Center);
+        files->setPadding(4.0f);
+        files->setGap(8.0f);
+        files->setBackgroundColor(Color{0.11f, 0.11f, 0.13f, 1.0f});
+        files->setFixedSize(0.0f, 36.0f);
 
-    // Get today
-    {
-        std::time_t t = std::time(nullptr);
-        std::tm* lt = std::localtime(&t);
-        if (lt) {
-            cur_year  = lt->tm_year + 1900;
-            cur_month = lt->tm_mon  + 1;
-            cur_day   = lt->tm_mday;
+        content_ = std::make_shared<FlexColumn>();
+        content_->setFlexGrow(1.0f);
+        content_->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
+        content_->setBackgroundColor(Color{0.09f, 0.09f, 0.11f, 1.0f});
+        auto root = std::make_shared<FlexColumn>(Widgets{toolbar, std::make_shared<DividerWidget>(1.0f), files, std::make_shared<DividerWidget>(0.5f), content_});
+        root->setGap(0.0f);
+        root->setBackgroundColor(Color{0.09f, 0.09f, 0.11f, 1.0f});
+        rebuild();
+        return root;
+    }
+
+    void start(XBusClient& xbus) {
+        XApplication::setTitle("Calendar");
+        xbus.OnBroadcast([this](const XBusMessage& m) {
+            const auto is = [&m](const char* service, auto op) { return std::strcmp(m.service_name_, service) == 0 && m.opcode_ == static_cast<uint32_t>(op); };
+            if (is(kService, CalendarOpcode::Changed) || is("com.freebsdx.Contacts", ContactsOpcode::ContactChanged)) load();
+        });
+        XApplication::setOnDrop("text/uri-list", [this](float, float, const std::string& uri) {
+            std::string path = uri.substr(0, uri.find_first_of("\r\n"));
+            if (path.starts_with("file://")) path = path.substr(7);
+            if (path.ends_with(".ics")) import(XApplication::takeDroppedFile(), path);
+            else status_->setText("Drop a calendar file (.ics) here.");
+        });
+        load();
+    }
+
+private:
+    enum class View { Month, Week, Day };
+
+    // ── Which days ──────────────────────────────────────────────────────────
+    void step(int by) {
+        const auto d = dateOf(day_);
+        if (view_ == View::Day) day_ += by;
+        else if (view_ == View::Week) day_ += 7 * by;
+        else {
+            const int m = d.year * 12 + d.month - 1 + by;
+            day_ = dayOf(m / 12, m % 12 + 1, 1);
+        }
+        rebuild();
+        load();
+    }
+    void show(View v) {
+        view_ = v;
+        rebuild();
+        load();
+    }
+    void openDay(int day) {
+        day_ = day;
+        show(View::Day);
+    }
+
+    // The events of the month shown, and of a week before and after it.
+    void load() {
+        const auto d = dateOf(day_);
+        const int first = dayOf(d.year, d.month, 1);
+        // (Answers come in order, so the last one is for the days shown now.)
+        callWithText<CalendarSaved>(kService, CalendarOpcode::EventsIn, CalendarDays{first - 7, first + personal::daysIn(d.year, d.month) + 6, {}}, "",
+                                    [this](const CalendarSaved&, const std::string& text) {
+            events_.clear();
+            for (const auto& f : personal::readRecords(text)) {
+                OnDay o{kNoDay, personal::eventFrom(f)};
+                for (const auto& [k, v] : f) if (k == "on") o.day = personal::dayFrom(v);
+                std::erase_if(o.event.other, [](const auto& kv) { return kv.first == "on"; });
+                if (o.day != kNoDay) events_.push_back(std::move(o));
+            }
+            if (!writing_) rebuild();
+        });
+    }
+
+    // ── The views ───────────────────────────────────────────────────────────
+    void rebuild() {
+        writing_ = false;
+        const auto d = dateOf(day_);
+        title_->setText(std::string(kMonthNames[d.month]) + " " + (view_ == View::Day ? std::to_string(d.day) + ", " : "") + std::to_string(d.year));
+        content_->clearChildren();
+        if (view_ == View::Month) showMonth();
+        else if (view_ == View::Week) showWeek();
+        else showDay();
+    }
+
+    void showMonth() {
+        auto names = std::make_shared<FlexRow>();
+        names->setGap(1.0f);
+        for (const char* n : kDayAbbr) {
+            auto cell = std::make_shared<FlexColumn>(Widgets{label(n, 11.0f, {0.6f, 0.6f, 0.6f, 1.0f})});
+            cell->setCrossAxisAlignment(CrossAxisAlignment::Center);
+            cell->setPadding(4.0f);
+            names->addChild(column(cell));
+        }
+        names->setBackgroundColor(Color{0.13f, 0.13f, 0.15f, 1.0f});
+        content_->addChild(names);
+        content_->addChild(std::make_shared<DividerWidget>());
+
+        const auto d = dateOf(day_);
+        const int first = dayOf(d.year, d.month, 1), days = personal::daysIn(d.year, d.month), now = today();
+        std::shared_ptr<FlexRow> week;
+        for (int cell = 0, before = weekdayOf(first); cell < (before + days + 6) / 7 * 7; ++cell) {
+            if (cell % 7 == 0) {
+                week = std::make_shared<FlexRow>();
+                week->setFlexGrow(1.0f);
+                week->setGap(1.0f);
+                week->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
+                content_->addChild(week);
+                content_->addChild(std::make_shared<DividerWidget>(0.5f));
+            }
+            const int day = first + cell - before;
+            if (day < first || day >= first + days) {
+                week->addChild(column(std::make_shared<FlexColumn>()));
+                continue;
+            }
+            int many = 0, birthdays = 0;
+            for (const OnDay& o : events_) if (o.day == day) { ++many; birthdays += o.event.birthday; }
+            // Up to three dots, then how many more.
+            auto dots = std::make_shared<FlexRow>();
+            for (int i = 0; i < std::min(many, 3); ++i)
+                dots->addChild(label("•", 10.0f, i < birthdays ? Color{0.90f, 0.55f, 0.75f, 1.0f} : Color{0.4f, 0.75f, 0.4f, 1.0f}));
+            if (many > 3) dots->addChild(label("+" + std::to_string(many - 3), 9.0f, {0.55f, 0.55f, 0.55f, 1.0f}));
+            auto inside = std::make_shared<FlexColumn>(Widgets{
+                label(std::to_string(day - first + 1), 12.0f, day == now ? Color{0.3f, 0.7f, 1.0f, 1.0f} : Color{0.85f, 0.85f, 0.85f, 1.0f}), dots});
+            inside->setPadding(4.0f);
+            inside->setFlexGrow(1.0f);
+            auto b = std::make_shared<ButtonWidget>(inside, [this, day] { openDay(day); });
+            b->setBackgroundColor(day == now ? Color{0.12f, 0.20f, 0.30f, 1.0f} : Color{0.10f, 0.10f, 0.12f, 1.0f});
+            b->setAccessibilityLabel(std::string(kMonthNames[d.month]) + " " + std::to_string(day - first + 1) + (many ? ", " + std::to_string(many) + (many == 1 ? " event" : " events") : ""));
+            week->addChild(column(b));
         }
     }
 
-    // Main content area (rebuilt on every navigation/view change)
-    static std::shared_ptr<FlexColumn> content_area;
-    static std::shared_ptr<TextWidget> header_title;
+    // What's in a week's cell: the first event's title, and how many more.
+    std::shared_ptr<ButtonWidget> weekCell(int day, const std::function<bool(const Event&)>& in) {
+        std::string text;
+        int many = 0;
+        for (const OnDay& o : events_) if (o.day == day && in(o.event) && ++many == 1) text = personal::cut(o.event.title, 14);
+        if (many > 1) text += " +" + std::to_string(many - 1);
+        auto b = std::make_shared<ButtonWidget>(label(text, 10.0f, {0.7f, 0.95f, 0.7f, 1.0f}), [this, day] { openDay(day); });
+        b->setBackgroundColor(many ? Color{0.16f, 0.30f, 0.16f, 1.0f} : Color{0.10f, 0.10f, 0.12f, 1.0f});
+        return column(b);
+    }
 
-    // Forward declarations
-    static std::function<void()>              rebuild_view;
-    static std::function<void()>              load_events;
-    static std::function<void(int,int,int)>   open_day;
-    static std::function<void(const CalEvent&)> show_add_edit;
+    void showWeek() {
+        const int sunday = day_ - weekdayOf(day_);
+        auto names = std::make_shared<FlexRow>(Widgets{std::make_shared<ContainerWidget>(40.0f, 0.0f, nullptr)});
+        for (int i = 0; i < 7; ++i) {
+            auto l = label(std::string(kDayAbbr[i]) + " " + std::to_string(dateOf(sunday + i).day), 11.0f,
+                           sunday + i == today() ? Color{0.3f, 0.7f, 1.0f, 1.0f} : Color{0.7f, 0.7f, 0.7f, 1.0f});
+            names->addChild(column(l));
+        }
+        names->setBackgroundColor(Color{0.13f, 0.13f, 0.15f, 1.0f});
+        names->setPadding(4.0f);
+        content_->addChild(names);
+        content_->addChild(std::make_shared<DividerWidget>());
 
-    // ── Load events for current month/year from XBus ─────────────────────────
-    load_events = []() {
-        if (!g_xbus) return;
-        events.clear();
-
-        [[maybe_unused]] static uint32_t total_pages = 1;
-        total_pages = 1;
-
-        std::function<void(uint32_t)> fetch = [&](uint32_t page) {
-            CalendarListRequest req{};
-            req.year_  = (uint16_t)cur_year;
-            req.month_ = (uint8_t)cur_month;
-            req.page_  = page;
-            g_xbus->Call("com.freebsdx.Calendar",
-                static_cast<uint32_t>(CalendarOpcode::ListEvents),
-                {reinterpret_cast<const uint8_t*>(&req), sizeof(req)},
-                [page](const XBusMessage& resp) {
-                    if (resp.opcode_ !=
-                        static_cast<uint32_t>(CalendarOpcode::EventPage)) return;
-                    CalendarEventPage ep{};
-                    std::memcpy(&ep, resp.payload_, sizeof(ep));
-                    total_pages = ep.total_ > 0 ? ep.total_ : 1;
-                    if (ep.valid_) {
-                        CalEvent e;
-                        e.id          = ep.event_id_;
-                        e.year        = ep.year_;
-                        e.month       = ep.month_;
-                        e.day         = ep.day_;
-                        e.hour        = ep.hour_;
-                        e.minute      = ep.minute_;
-                        e.end_hour    = ep.end_hour_;
-                        e.end_minute  = ep.end_minute_;
-                        e.reminder_min = ep.reminder_min_;
-                        e.all_day     = ep.all_day_;
-                        e.title       = std::string(ep.title_,
-                            strnlen(ep.title_, sizeof(ep.title_)));
-                        e.description = std::string(ep.description_,
-                            strnlen(ep.description_, sizeof(ep.description_)));
-                        e.location    = std::string(ep.location_,
-                            strnlen(ep.location_, sizeof(ep.location_)));
-                        events.push_back(std::move(e));
-                    }
-                    // Compositor sends one EventPage per Call (for the given page).
-                    // Subsequent pages are fetched with new Calls.
-                    if (page + 1 < ep.total_) {
-                        // fetch next page
-                    }
-                    rebuild_view();
-                });
+        auto hours = std::make_shared<FlexColumn>();
+        const auto line = [&](const std::string& what, const std::function<bool(const Event&)>& in) {
+            auto l = label(what, 10.0f, {0.58f, 0.58f, 0.58f, 1.0f});
+            l->setFixedSize(40.0f, 0.0f);
+            auto row = std::make_shared<FlexRow>(Widgets{l});
+            for (int i = 0; i < 7; ++i) {
+                row->addChild(std::make_shared<DividerWidget>());
+                row->addChild(weekCell(sunday + i, in));
+            }
+            row->setFixedSize(0.0f, 28.0f);
+            hours->addChild(row);
+            hours->addChild(std::make_shared<DividerWidget>(0.5f));
         };
-        // Fetch all pages sequentially via repeated Calls
-        // (simplified: fetch up to 64 events via individual page requests)
-        for (uint32_t p = 0; p < 64; ++p) {
-            CalendarListRequest req{};
-            req.year_  = (uint16_t)cur_year;
-            req.month_ = (uint8_t)cur_month;
-            req.page_  = p;
-            g_xbus->Call("com.freebsdx.Calendar",
-                static_cast<uint32_t>(CalendarOpcode::ListEvents),
-                {reinterpret_cast<const uint8_t*>(&req), sizeof(req)},
-                [p](const XBusMessage& resp) {
-                    if (resp.opcode_ !=
-                        static_cast<uint32_t>(CalendarOpcode::EventPage)) return;
-                    CalendarEventPage ep{};
-                    std::memcpy(&ep, resp.payload_, sizeof(ep));
-                    if (!ep.valid_ || p >= ep.total_) return;
-                    CalEvent e;
-                    e.id          = ep.event_id_;
-                    e.year        = ep.year_;
-                    e.month       = ep.month_;
-                    e.day         = ep.day_;
-                    e.hour        = ep.hour_;
-                    e.minute      = ep.minute_;
-                    e.end_hour    = ep.end_hour_;
-                    e.end_minute  = ep.end_minute_;
-                    e.reminder_min = ep.reminder_min_;
-                    e.all_day     = ep.all_day_;
-                    e.title       = std::string(ep.title_,
-                        strnlen(ep.title_, sizeof(ep.title_)));
-                    e.description = std::string(ep.description_,
-                        strnlen(ep.description_, sizeof(ep.description_)));
-                    e.location    = std::string(ep.location_,
-                        strnlen(ep.location_, sizeof(ep.location_)));
-                    // Deduplicate
-                    for (auto& ex : events) if (ex.id == e.id) return;
-                    events.push_back(std::move(e));
-                    rebuild_view();
-                });
-        }
-    };
+        const bool some = std::any_of(events_.begin(), events_.end(), [&](const OnDay& o) { return o.event.all_day && o.day >= sunday && o.day < sunday + 7; });
+        if (some) line("All day", [](const Event& e) { return e.all_day; });
+        for (int h = 0; h < 24; ++h)
+            line(std::to_string(h % 12 ? h % 12 : 12) + (h < 12 ? " AM" : " PM"), [h](const Event& e) { return !e.all_day && e.start / 60 == h; });
+        auto scroll = std::make_shared<ScrollViewWidget>(hours);
+        scroll->setFlexGrow(1.0f);
+        content_->addChild(scroll);
+    }
 
-    // ── Add/Edit dialog ───────────────────────────────────────────────────────
-    show_add_edit = [](const CalEvent& tmpl) {
-        if (!content_area) return;
-        content_area->clearChildren();
-
-        auto title_hdr = std::make_shared<TextWidget>(
-            tmpl.id ? "Edit Event" : "New Event", 16.0f);
-        title_hdr->setColor(Color{0.95f, 0.95f, 0.95f, 1.0f});
-
-        // Title field
-        auto title_lbl = std::make_shared<TextWidget>("Title", 12.0f);
-        title_lbl->setColor(Color{0.7f, 0.7f, 0.7f, 1.0f});
-        auto title_in  = std::make_shared<TextInputWidget>(tmpl.title);
-
-        // Date — a calendar date picker (dogfoods xkit DatePickerWidget), seeded
-        // to the event's date or the day the calendar is showing.
-        auto date_lbl  = std::make_shared<TextWidget>("Date", 12.0f);
-        date_lbl->setColor(Color{0.7f, 0.7f, 0.7f, 1.0f});
-        auto date_picker = std::make_shared<DatePickerWidget>(Date{
-            tmpl.year  ? (int)tmpl.year  : cur_year,
-            tmpl.month ? (int)tmpl.month : cur_month,
-            tmpl.day   ? (int)tmpl.day   : cur_day});
-
-        // Time fields
-        auto time_lbl  = std::make_shared<TextWidget>("Start time (HH MM)", 12.0f);
-        time_lbl->setColor(Color{0.7f, 0.7f, 0.7f, 1.0f});
-        char time_str[12]{};
-        std::snprintf(time_str, sizeof(time_str), "%02d %02d",
-                      tmpl.hour, tmpl.minute);
-        auto time_in   = std::make_shared<TextInputWidget>(time_str);
-
-        auto etime_lbl = std::make_shared<TextWidget>("End time  (HH MM)", 12.0f);
-        etime_lbl->setColor(Color{0.7f, 0.7f, 0.7f, 1.0f});
-        char etime_str[12]{};
-        std::snprintf(etime_str, sizeof(etime_str), "%02d %02d",
-                      tmpl.end_hour, tmpl.end_minute);
-        auto etime_in  = std::make_shared<TextInputWidget>(etime_str);
-
-        // Location
-        auto loc_lbl   = std::make_shared<TextWidget>("Location", 12.0f);
-        loc_lbl->setColor(Color{0.7f, 0.7f, 0.7f, 1.0f});
-        auto loc_in    = std::make_shared<TextInputWidget>(tmpl.location);
-
-        // Description
-        auto desc_lbl  = std::make_shared<TextWidget>("Notes", 12.0f);
-        desc_lbl->setColor(Color{0.7f, 0.7f, 0.7f, 1.0f});
-        auto desc_in   = std::make_shared<TextInputWidget>(tmpl.description);
-
-        // Reminder
-        auto rem_lbl   = std::make_shared<TextWidget>("Reminder (minutes, 0=none)", 12.0f);
-        rem_lbl->setColor(Color{0.7f, 0.7f, 0.7f, 1.0f});
-        char rem_str[8]{};
-        std::snprintf(rem_str, sizeof(rem_str), "%d", (int)tmpl.reminder_min);
-        auto rem_in    = std::make_shared<TextInputWidget>(rem_str);
-
-        // Status label
-        auto status_lbl = std::make_shared<TextWidget>("", 12.0f);
-        status_lbl->setColor(Color{0.55f, 0.8f, 0.55f, 1.0f});
-
-        // Save button
-        uint32_t existing_id = tmpl.id;
-        auto save_btn = std::make_shared<ButtonWidget>(
-            std::make_shared<TextWidget>(tmpl.id ? "Update" : "Save", 13.0f),
-            [=]() mutable {
-                if (!g_xbus) return;
-                // Parse date
-                int y=0,mo=0,d=0,h=0,mi=0,eh=0,em=0;
-                Date dv = date_picker->value();
-                y = dv.year; mo = dv.month; d = dv.day;
-                // "09 30", "9:30" or just "9"
-                const auto read_time = [](std::string t, int& hour, int& minute) {
-                    std::replace(t.begin(), t.end(), ':', ' ');
-                    std::istringstream in(t);
-                    minute = 0;
-                    if (!(in >> hour)) return false;
-                    if (in >> std::ws; !in.eof() && !(in >> minute)) return false;
-                    return hour >= 0 && hour < 24 && minute >= 0 && minute < 60;
-                };
-                if (!read_time(time_in->text(), h, mi) || !read_time(etime_in->text(), eh, em)) {
-                    status_lbl->setText("Enter the times as hours and minutes, like 09 30.");
-                    return;
-                }
-                int rem = 0;
-                try { rem = std::clamp(std::stoi(rem_in->text()), 0, 65535); } catch(...) {}
-
-                CalendarEvent req{};
-                req.id_         = existing_id;
-                req.year_       = (uint16_t)y;
-                req.month_      = (uint8_t)mo;
-                req.day_        = (uint8_t)d;
-                req.hour_       = (uint8_t)h;
-                req.minute_     = (uint8_t)mi;
-                req.end_hour_   = (uint8_t)eh;
-                req.end_minute_ = (uint8_t)em;
-                req.reminder_min_ = (uint16_t)rem;
-                std::strncpy(req.title_,  title_in->text().c_str(), 79);
-                std::strncpy(req.description_, desc_in->text().c_str(), 79);
-                std::strncpy(req.location_, loc_in->text().c_str(), 31);
-
-                auto opcode = existing_id
-                    ? CalendarOpcode::UpdateEvent
-                    : CalendarOpcode::AddEvent;
-                g_xbus->Call("com.freebsdx.Calendar",
-                    static_cast<uint32_t>(opcode),
-                    {reinterpret_cast<const uint8_t*>(&req), sizeof(req)},
-                    [status_lbl](const XBusMessage&) {
-                        status_lbl->setText("Saved.");
-                        load_events();
-                        rebuild_view();
-                    });
-            });
-        save_btn->setBackgroundColor(Color{0.22f, 0.50f, 0.85f, 1.0f});
-        save_btn->setPadding(8.0f);
-
-        // Cancel button
-        auto cancel_btn = std::make_shared<ButtonWidget>(
-            std::make_shared<TextWidget>("Cancel", 13.0f),
-            []() { rebuild_view(); });
-        cancel_btn->setBackgroundColor(Color{0.25f, 0.25f, 0.28f, 1.0f});
-        cancel_btn->setPadding(8.0f);
-
-        auto btn_row = std::make_shared<FlexRow>(
-            std::vector<std::shared_ptr<Widget>>{save_btn,
-                std::make_shared<Spacer>(12,0), cancel_btn});
-        btn_row->setCrossAxisAlignment(CrossAxisAlignment::Center);
-
-        auto form = std::make_shared<FlexColumn>(
-            std::vector<std::shared_ptr<Widget>>{
-                title_hdr,
-                std::make_shared<Spacer>(0,12),
-                title_lbl, title_in,
-                std::make_shared<Spacer>(0,6),
-                date_lbl, date_picker,
-                std::make_shared<Spacer>(0,6),
-                time_lbl, time_in,
-                std::make_shared<Spacer>(0,6),
-                etime_lbl, etime_in,
-                std::make_shared<Spacer>(0,6),
-                loc_lbl, loc_in,
-                std::make_shared<Spacer>(0,6),
-                desc_lbl, desc_in,
-                std::make_shared<Spacer>(0,6),
-                rem_lbl, rem_in,
-                std::make_shared<Spacer>(0,16),
-                btn_row,
-                std::make_shared<Spacer>(0,8),
-                status_lbl,
-            });
-        form->setGap(2.0f);
-        form->setPadding(20.0f);
-        form->setBackgroundColor(Color{0.13f, 0.13f, 0.16f, 1.0f});
-        form->setFixedSize(480.0f, 0.0f);
-
-        auto center = std::make_shared<FlexColumn>(
-            std::vector<std::shared_ptr<Widget>>{form});
-        center->setMainAxisAlignment(MainAxisAlignment::Center);
-        center->setCrossAxisAlignment(CrossAxisAlignment::Center);
-        center->setFlexGrow(1.0f);
-        content_area->addChild(center);
-    };
-
-    // ── Day view ──────────────────────────────────────────────────────────────
-    open_day = [](int y, int m, int d) {
-        cur_view = View::Day;
-        cur_year = y; cur_month = m; cur_day = d;
-        if (header_title)
-            header_title->setText(std::string(kMonthNames[m]) + " " +
-                std::to_string(d) + ", " + std::to_string(y));
-        rebuild_view();
-    };
-
-    // ── Rebuild main content ──────────────────────────────────────────────────
-    rebuild_view = []() {
-        if (!content_area) return;
-        content_area->clearChildren();
-
-        if (cur_view == View::Month) {
-            // ── Month view ────────────────────────────────────────────────────
-            // Day-of-week header
-            auto dow_row = std::make_shared<FlexRow>(
-                std::vector<std::shared_ptr<Widget>>{});
-            for (int i = 0; i < 7; ++i) {
-                auto lbl = std::make_shared<TextWidget>(kDayAbbr[i], 11.0f);
-                lbl->setColor(Color{0.6f, 0.6f, 0.6f, 1.0f});
-                lbl->setFlexGrow(1.0f);
-                lbl->setFlexBasis(0.0f);   // seven equal columns, whatever is in them
-                dow_row->addChild(lbl);
+    void showDay() {
+        auto col = std::make_shared<FlexColumn>();
+        col->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
+        col->setPadding(12.0f);
+        col->setGap(4.0f);
+        bool any = false;
+        for (const OnDay& o : events_) {                  // (they come sorted)
+            if (o.day != day_) continue;
+            any = true;
+            const Event& e = o.event;
+            auto when = label(e.all_day ? "All day" : clockText(e.start) + "–" + clockText(e.end), 11.0f, {0.62f, 0.62f, 0.62f, 1.0f});
+            when->setFixedSize(90.0f, 0.0f);
+            auto name = label(e.birthday ? "🎂 " + e.title : e.title, 13.0f, {0.9f, 0.9f, 0.9f, 1.0f});
+            name->setFlexGrow(1.0f);
+            auto row = std::make_shared<FlexRow>(Widgets{when, name});
+            if (!e.birthday) {                             // (that one is changed in Contacts)
+                row->addChild(button(" Edit ", kGrey, [this, o] { edit(o); }));
+                auto del = button(" ✕ ", kRed, [this, o] { askToDelete(o); });
+                del->setAccessibilityLabel("Delete " + e.title);
+                row->addChild(del);
             }
-            dow_row->setCrossAxisAlignment(CrossAxisAlignment::Center);
-            dow_row->setPadding(4.0f);
-            dow_row->setBackgroundColor(Color{0.13f, 0.13f, 0.15f, 1.0f});
-            content_area->addChild(dow_row);
-            content_area->addChild(std::make_shared<DividerWidget>());
-
-            int first_dow = calendar::firstWeekday(cur_year, cur_month);
-            int dim = calendar::daysInMonth(cur_year, cur_month);
-
-            // Get today
-            std::time_t now = std::time(nullptr);
-            std::tm* lt = std::localtime(&now);
-            int today_y = lt ? lt->tm_year + 1900 : 0;
-            int today_m = lt ? lt->tm_mon  + 1    : 0;
-            int today_d = lt ? lt->tm_mday         : 0;
-
-            int cell = 0;
-            auto week_row = std::make_shared<FlexRow>(
-                std::vector<std::shared_ptr<Widget>>{});
-            week_row->setFlexGrow(1.0f);
-
-            auto flush_row = [&]() {
-                // Pad remaining cells in row with empty spacers
-                while (cell % 7 != 0) {
-                    auto pad = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{});   // (a Spacer ignores grow and basis)
-                    pad->setFlexGrow(1.0f);
-                    pad->setFlexBasis(0.0f);
-                    week_row->addChild(pad);
-                    ++cell;
+            row->setCrossAxisAlignment(CrossAxisAlignment::Center);
+            row->setPadding(8.0f);
+            row->setGap(8.0f);
+            auto block = std::make_shared<FlexColumn>(Widgets{row});
+            block->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
+            block->setBackgroundColor(e.birthday ? Color{0.24f, 0.14f, 0.20f, 1.0f} : Color{0.14f, 0.22f, 0.14f, 1.0f});
+            block->setBorderRadius(6.0f);
+            block->setGap(2.0f);
+            const auto more = [&](const std::string& text) {
+                std::istringstream lines(text);
+                int n = 0;
+                for (std::string s; std::getline(lines, s);) {
+                    if (++n > 12) { block->addChild(label("  …", 11.0f, {0.55f, 0.70f, 0.55f, 1.0f})); break; }
+                    block->addChild(label("  " + s, 11.0f, {0.55f, 0.70f, 0.55f, 1.0f}));
                 }
-                week_row->setGap(1.0f);
-                content_area->addChild(week_row);
-                content_area->addChild(std::make_shared<DividerWidget>(0.5f));
-                week_row = std::make_shared<FlexRow>(
-                    std::vector<std::shared_ptr<Widget>>{});
-                week_row->setFlexGrow(1.0f);
             };
+            if (!e.place.empty()) more("📍 " + e.place);
+            if (e.repeat != Repeat::Never && !e.birthday) more("↻ " + personal::repeatText(e));
+            if (e.reminder) more("Reminder: " + reminderText(e.reminder));
+            more(e.notes);
+            if (block->children().size() > 1) block->addChild(std::make_shared<Spacer>(0, 6));
+            col->addChild(block);
+            col->addChild(std::make_shared<Spacer>(0, 4));
+        }
+        if (!any) {
+            auto none = label(day_ == today() ? "No events today" : "No events on this day", 13.0f, {0.58f, 0.58f, 0.62f, 1.0f});
+            none->setPadding(16.0f);
+            col->addChild(none);
+        }
+        auto more = button("+ Add Event", kGreen, [this] { add(); });
+        more->setPadding(10.0f);
+        col->addChild(std::make_shared<Spacer>(0, 12));
+        col->addChild(std::make_shared<FlexRow>(Widgets{more}));
+        auto scroll = std::make_shared<ScrollViewWidget>(col);
+        scroll->setFlexGrow(1.0f);
+        content_->addChild(scroll);
+    }
 
-            // Leading empty cells
-            for (int i = 0; i < first_dow; ++i) {
-                // An empty cell, as wide as a day (basis 0 and grow, as every cell):
-                // it had no width, and the 1st came under Sunday whatever day it was.
-                auto pad = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{});   // (a Spacer ignores grow and basis)
-                pad->setFlexGrow(1.0f);
-                pad->setFlexBasis(0.0f);
-                week_row->addChild(pad);
-                ++cell;
-            }
+    // ── Writing one ─────────────────────────────────────────────────────────
+    void add() {
+        Event e;
+        e.day = day_;
+        showForm(e, day_, false);
+    }
 
-            for (int d = 1; d <= dim; ++d) {
-                // Count events on this day
-                int ev_count = 0;
-                for (const auto& e : events)
-                    if (e.year == cur_year && e.month == cur_month && e.day == d)
-                        ++ev_count;
+    void edit(const OnDay& o) {
+        if (o.event.repeat == Repeat::Never) return showForm(o.event, o.day, false);
+        Dialog::show("Change which?", "This event repeats. The others stay as they are if you change only this one.",
+                     {{"Cancel", nullptr, false}, {"All of them", [this, o] { showForm(o.event, o.day, false); }, false},
+                      {"Only this one", [this, o] { showForm(o.event, o.day, true); }, true}});
+    }
 
-                bool is_today = (cur_year == today_y &&
-                                 cur_month == today_m && d == today_d);
+    void askToDelete(const OnDay& o) {
+        const auto remove = [this, o](bool only) {
+            callWithText<CalendarSaved>(kService, CalendarOpcode::DeleteEvent, CalendarChange{o.event.id, only ? 1u : 0u, o.day, {}}, "",
+                                        [this](const CalendarSaved& r, const std::string&) {
+                if (r.id_ && !r.ok_) status_->setText("The change couldn't be saved. Is the disk full?");
+                load();
+            });
+        };
+        const std::string name = "\"" + personal::cut(o.event.title, 60) + "\"";
+        if (o.event.repeat == Repeat::Never) return (void)Dialog::confirm("Delete this event?", name + " will be gone for good.", "Delete", [remove] { remove(false); });
+        Dialog::show("Delete which?", name + " repeats.", {{"Cancel", nullptr, false}, {"All of them", [remove] { remove(false); }, false},
+                                                           {"Only this one", [remove] { remove(true); }, true}});
+    }
 
-                // Day number label
-                auto day_num = std::make_shared<TextWidget>(
-                    std::to_string(d), 12.0f);
-                day_num->setColor(is_today
-                    ? Color{0.3f, 0.7f, 1.0f, 1.0f}
-                    : Color{0.85f, 0.85f, 0.85f, 1.0f});
+    // What's in the form; what depends on what is put in and left out by arrange().
+    struct Form {
+        Event old;
+        int   day = 0;
+        bool  only = false;              // one day of a series: an event of its own
+        std::shared_ptr<TextInputWidget> title, start, end, place;
+        std::shared_ptr<MultilineTextInputWidget> notes;
+        std::shared_ptr<DatePickerWidget> date, until;
+        std::shared_ptr<SwitchWidget> all_day;
+        std::shared_ptr<DropdownWidget> repeat, stop, reminder;
+        std::vector<int> minutes;        // what the reminders to choose from are
+        std::shared_ptr<FlexRow> when, again;
+        std::shared_ptr<Widget> date_col, start_col, end_col, repeat_col, stop_col, until_col;
+        std::shared_ptr<TextWidget> wrong;
 
-                // Event dot row (up to 3 dots)
-                auto dots_row = std::make_shared<FlexRow>(
-                    std::vector<std::shared_ptr<Widget>>{});
-                int shown = std::min(ev_count, 3);
-                for (int i = 0; i < shown; ++i) {
-                    auto dot = std::make_shared<TextWidget>("•", 10.0f);
-                    dot->setColor(Color{0.4f, 0.75f, 0.4f, 1.0f});
-                    dots_row->addChild(dot);
-                }
-                if (ev_count > 3) {
-                    auto more = std::make_shared<TextWidget>(
-                        "+" + std::to_string(ev_count - 3), 9.0f);
-                    more->setColor(Color{0.55f, 0.55f, 0.55f, 1.0f});
-                    dots_row->addChild(more);
-                }
-
-                auto cell_col = std::make_shared<FlexColumn>(
-                    std::vector<std::shared_ptr<Widget>>{day_num, dots_row});
-                cell_col->setPadding(4.0f);
-                cell_col->setFlexGrow(1.0f);
-
-                int cap_d = d, cap_y = cur_year, cap_m = cur_month;
-                auto day_btn = std::make_shared<ButtonWidget>(cell_col,
-                    [cap_y, cap_m, cap_d]() {
-                        open_day(cap_y, cap_m, cap_d);
-                    });
-                day_btn->setBackgroundColor(is_today
-                    ? Color{0.12f, 0.20f, 0.30f, 1.0f}
-                    : Color{0.10f, 0.10f, 0.12f, 1.0f});
-                day_btn->setFlexGrow(1.0f);
-                day_btn->setFlexBasis(0.0f);
-
-                week_row->addChild(day_btn);
-                ++cell;
-
-                if (cell % 7 == 0) flush_row();
-            }
-
-            // Flush last partial row
-            if (cell % 7 != 0) flush_row();
-
-        } else if (cur_view == View::Week) {
-            // ── Week view ─────────────────────────────────────────────────────
-            // Find Sunday of the current week containing cur_day
-            std::tm base_tm{};
-            base_tm.tm_year = cur_year - 1900;
-            base_tm.tm_mon  = cur_month - 1;
-            base_tm.tm_mday = cur_day;
-            base_tm.tm_isdst = -1;
-            std::mktime(&base_tm);
-            int dow = base_tm.tm_wday; // 0=Sun
-
-            // Column headers: Sun through Sat
-            auto col_hdr = std::make_shared<FlexRow>(
-                std::vector<std::shared_ptr<Widget>>{
-                    // time gutter
-                    std::make_shared<ContainerWidget>(40.0f, 0.0f, nullptr),
-                });
-            for (int i = 0; i < 7; ++i) {
-                std::tm d_tm = base_tm;
-                d_tm.tm_mday += i - dow;
-                std::mktime(&d_tm);
-                char buf[16];
-                std::snprintf(buf, sizeof(buf), "%s %d",
-                    kDayAbbr[i], d_tm.tm_mday);
-                auto lbl = std::make_shared<TextWidget>(buf, 11.0f);
-                lbl->setColor(Color{0.7f, 0.7f, 0.7f, 1.0f});
-                lbl->setFlexGrow(1.0f);
-                lbl->setFlexBasis(0.0f);
-                col_hdr->addChild(lbl);
-            }
-            col_hdr->setBackgroundColor(Color{0.13f, 0.13f, 0.15f, 1.0f});
-            col_hdr->setPadding(4.0f);
-            content_area->addChild(col_hdr);
-            content_area->addChild(std::make_shared<DividerWidget>());
-
-            // Hour rows
-            auto hour_col = std::make_shared<FlexColumn>(
-                std::vector<std::shared_ptr<Widget>>{});
-            for (int hr = 0; hr < 24; ++hr) {
-                char time_buf[8];
-                std::snprintf(time_buf, sizeof(time_buf),
-                    hr == 0 ? "12 AM" : hr < 12 ? "%d AM" :
-                    hr == 12 ? "12 PM" : "%d PM",
-                    hr <= 12 ? hr : hr - 12);
-                auto time_lbl = std::make_shared<TextWidget>(time_buf, 10.0f);
-                time_lbl->setColor(Color{0.45f, 0.45f, 0.45f, 1.0f});
-                time_lbl->setFixedSize(40.0f, 0.0f);
-
-                auto hr_row = std::make_shared<FlexRow>(
-                    std::vector<std::shared_ptr<Widget>>{time_lbl});
-                hr_row->setFlexGrow(1.0f);
-
-                for (int col = 0; col < 7; ++col) {
-                    std::tm d_tm = base_tm;
-                    d_tm.tm_mday += col - dow;
-                    std::mktime(&d_tm);
-                    int col_year  = d_tm.tm_year + 1900;
-                    int col_month = d_tm.tm_mon  + 1;
-                    int col_day   = d_tm.tm_mday;
-
-                    // Find events at this hour/day
-                    std::string ev_str;
-                    for (const auto& e : events) {
-                        if (e.year == col_year && e.month == col_month &&
-                            e.day  == col_day  && e.hour == hr) {
-                            ev_str = e.title.substr(0, 10);
-                            break;
-                        }
-                    }
-
-                    Color bg = ev_str.empty()
-                        ? Color{0.10f, 0.10f, 0.12f, 1.0f}
-                        : Color{0.16f, 0.30f, 0.16f, 1.0f};
-                    auto cell_lbl = std::make_shared<TextWidget>(ev_str, 10.0f);
-                    cell_lbl->setColor(Color{0.7f, 0.95f, 0.7f, 1.0f});
-                    int cy=col_year, cm=col_month, cd=col_day;
-                    auto cell_btn = std::make_shared<ButtonWidget>(cell_lbl,
-                        [cy, cm, cd](){ open_day(cy, cm, cd); });
-                    cell_btn->setBackgroundColor(bg);
-                    cell_btn->setFlexGrow(1.0f);
-                    cell_btn->setFlexBasis(0.0f);
-                    hr_row->addChild(std::make_shared<DividerWidget>());
-                    hr_row->addChild(cell_btn);
-                }
-
-                hr_row->setFixedSize(0.0f, 28.0f);
-                hour_col->addChild(hr_row);
-                hour_col->addChild(std::make_shared<DividerWidget>(0.5f));
-            }
-
-            auto scroll = std::make_shared<ScrollViewWidget>(hour_col);
-            scroll->setFlexGrow(1.0f);
-            content_area->addChild(scroll);
-
-        } else {
-            // ── Day view ──────────────────────────────────────────────────────
-            auto day_col = std::make_shared<FlexColumn>(
-                std::vector<std::shared_ptr<Widget>>{});
-
-            // Collect events for this day
-            std::vector<const CalEvent*> day_events;
-            for (const auto& e : events)
-                if (e.year == cur_year && e.month == cur_month && e.day == cur_day)
-                    day_events.push_back(&e);
-            std::sort(day_events.begin(), day_events.end(),
-                [](const CalEvent* a, const CalEvent* b){
-                    return a->hour != b->hour ? a->hour < b->hour
-                                              : a->minute < b->minute;
-                });
-
-            if (day_events.empty()) {
-                auto empty = std::make_shared<TextWidget>(
-                    "No events today", 13.0f);
-                empty->setColor(Color{0.4f, 0.4f, 0.45f, 1.0f});
-                day_col->addChild([&]{ auto c = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{empty}); c->setPadding(16.0f); return c; }());
-            }
-
-            for (const auto* ep : day_events) {
-                char time_str[16];
-                std::snprintf(time_str, sizeof(time_str), "%02d:%02d–%02d:%02d",
-                    ep->hour, ep->minute, ep->end_hour, ep->end_minute);
-
-                auto time_lbl = std::make_shared<TextWidget>(time_str, 11.0f);
-                time_lbl->setColor(Color{0.55f, 0.55f, 0.55f, 1.0f});
-                time_lbl->setFixedSize(90.0f, 0.0f);
-
-                auto title_w = std::make_shared<TextWidget>(ep->title, 13.0f);
-                title_w->setColor(Color{0.9f, 0.9f, 0.9f, 1.0f});
-                title_w->setFlexGrow(1.0f);
-
-                // Delete button
-                uint32_t ev_id = ep->id;
-                auto del_btn = std::make_shared<ButtonWidget>(
-                    std::make_shared<TextWidget>(" ✕ ", 11.0f),
-                    [ev_id]() {
-                        if (!g_xbus) return;
-                        CalendarDeleteRequest req{};
-                        req.event_id_ = ev_id;
-                        g_xbus->Call("com.freebsdx.Calendar",
-                            static_cast<uint32_t>(CalendarOpcode::DeleteEvent),
-                            {reinterpret_cast<const uint8_t*>(&req), sizeof(req)},
-                            [](const XBusMessage&) {
-                                load_events();
-                                rebuild_view();
-                            });
-                    });
-                del_btn->setBackgroundColor(Color{0.35f, 0.12f, 0.12f, 1.0f});
-
-                auto ev_row = std::make_shared<FlexRow>(
-                    std::vector<std::shared_ptr<Widget>>{
-                        time_lbl,
-                        title_w,
-                        del_btn,
-                    });
-                ev_row->setCrossAxisAlignment(CrossAxisAlignment::Center);
-                ev_row->setPadding(8.0f);
-                ev_row->setGap(8.0f);
-                ev_row->setBackgroundColor(Color{0.14f, 0.22f, 0.14f, 1.0f});
-
-                // Show location/description if present
-                if (!ep->location.empty() || !ep->description.empty()) {
-                    auto detail = std::make_shared<TextWidget>(
-                        (ep->location.empty() ? "" : "📍 " + ep->location + "  ") +
-                        ep->description.substr(0, 60), 11.0f);
-                    detail->setColor(Color{0.55f, 0.70f, 0.55f, 1.0f});
-                    auto detail_col = std::make_shared<FlexColumn>(
-                        std::vector<std::shared_ptr<Widget>>{ev_row, detail});
-                    detail_col->setGap(2.0f);
-                    detail_col->setPadding(4.0f);
-                    day_col->addChild(detail_col);
-                } else {
-                    day_col->addChild(ev_row);
-                }
-                day_col->addChild(std::make_shared<Spacer>(0, 4));
-            }
-
-            // Add Event button at bottom of day view
-            auto add_ev_btn = std::make_shared<ButtonWidget>(
-                std::make_shared<TextWidget>("+ Add Event", 13.0f),
-                []() {
-                    CalEvent tmpl{};
-                    tmpl.year     = (uint16_t)cur_year;
-                    tmpl.month    = (uint8_t)cur_month;
-                    tmpl.day      = (uint8_t)cur_day;
-                    tmpl.hour     = 9;
-                    tmpl.end_hour = 10;
-                    show_add_edit(tmpl);
-                });
-            add_ev_btn->setBackgroundColor(Color{0.22f, 0.48f, 0.22f, 1.0f});
-            add_ev_btn->setPadding(10.0f);
-            day_col->addChild(std::make_shared<Spacer>(0, 12));
-            day_col->addChild(add_ev_btn);
-
-            day_col->setPadding(12.0f);
-            day_col->setGap(4.0f);
-            auto scroll = std::make_shared<ScrollViewWidget>(day_col);
-            scroll->setFlexGrow(1.0f);
-            content_area->addChild(scroll);
+        [[nodiscard]] bool special() const { return old.repeat != Repeat::Never && (old.every != 1 || old.weekdays || old.nth); }
+        void arrange() const {
+            const auto fill = [](const std::shared_ptr<FlexRow>& row, const Widgets& with) {
+                if (row->children() == with) return;
+                row->clearChildren();
+                for (const auto& w : with) row->addChild(w);
+            };
+            fill(when, all_day->value() ? Widgets{date_col} : Widgets{date_col, start_col, end_col});
+            if (!again) return;
+            Widgets w{repeat_col};
+            if (repeat->selected() > 0) w.push_back(stop_col);
+            if (repeat->selected() > 0 && stop->selected() == 1) w.push_back(until_col);
+            fill(again, w);
         }
     };
 
-    // ── Toolbar ───────────────────────────────────────────────────────────────
-    auto prev_btn = std::make_shared<ButtonWidget>(
-        std::make_shared<TextWidget>(" ← ", 14.0f),
-        []() {
-            if (cur_view == View::Day) {
-                if (--cur_day < 1) {
-                    if (--cur_month < 1) { cur_month=12; --cur_year; }
-                    cur_day = calendar::daysInMonth(cur_year, cur_month);
-                }
-            } else {
-                if (--cur_month < 1) { cur_month = 12; --cur_year; }
-                cur_day = 1;
+    void showForm(const Event& old, int day, bool only) {
+        writing_ = true;
+        content_->clearChildren();
+        auto f = std::make_shared<Form>();
+        form_ = f;
+        f->old = old;
+        f->day = day;
+        f->only = only;
+        const std::weak_ptr<Form> weak = f;
+        const auto arrange = [weak] { if (const auto form = weak.lock()) form->arrange(); };
+
+        auto col = std::make_shared<FlexColumn>();
+        col->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
+        col->setGap(14.0f);
+        col->setPadding(20.0f);
+        col->setBackgroundColor(Color{0.13f, 0.13f, 0.16f, 1.0f});
+        col->setFixedSize(520.0f, 0.0f);
+        col->addChild(label(!old.id ? "New Event" : only ? "Edit Only This One" : old.repeat != Repeat::Never ? "Edit All of Them" : "Edit Event", 16.0f, {0.95f, 0.95f, 0.95f, 1.0f}));
+
+        const auto field = [](const std::string& text, const std::shared_ptr<Widget>& what) {
+            what->setAccessibilityLabel(text);
+            auto c = std::make_shared<FlexColumn>(Widgets{label(text, 12.0f, {0.7f, 0.7f, 0.7f, 1.0f}), what});
+            c->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
+            c->setGap(3.0f);
+            return c;
+        };
+        const auto row = [&] {
+            auto r = std::make_shared<FlexRow>();
+            r->setGap(12.0f);
+            col->addChild(r);
+            return r;
+        };
+
+        f->title = std::make_shared<TextInputWidget>(old.title);
+        f->title->setAutofocus(true);
+        col->addChild(field("Title", f->title));
+
+        const auto date = [](int d) { const auto x = dateOf(d); return Date{x.year, x.month, x.day}; };
+        f->date = std::make_shared<DatePickerWidget>(date(day));
+        f->start = std::make_shared<TextInputWidget>(clockText(old.all_day ? 9 * 60 : old.start));
+        f->end = std::make_shared<TextInputWidget>(clockText(old.all_day ? 10 * 60 : old.end));
+        f->start->setFixedSize(110.0f, 32.0f);
+        f->end->setFixedSize(110.0f, 32.0f);
+        f->date_col = field("Date", f->date);
+        f->start_col = field("Starts", f->start);
+        f->end_col = field("Ends", f->end);
+        f->when = row();
+        f->all_day = std::make_shared<SwitchWidget>(old.all_day, [arrange](bool) { arrange(); });
+        f->all_day->setAccessibilityLabel("All day");
+        auto all_day = std::make_shared<FlexRow>(Widgets{f->all_day, label("All day", 12.0f, {0.7f, 0.7f, 0.7f, 1.0f})});
+        all_day->setCrossAxisAlignment(CrossAxisAlignment::Center);
+        all_day->setGap(8.0f);
+        col->addChild(all_day);
+
+        // The simple ways to repeat, and the one it has if that's another (from a file).
+        if (!only) {
+            std::vector<std::string> ways{"Never", "Every day", "Every week", "Every month", "Every year"};
+            int way = static_cast<int>(old.repeat);
+            if (f->special()) {
+                Event rule = old;
+                rule.until = kNoDay;
+                way = static_cast<int>(ways.size());
+                ways.push_back(personal::repeatText(rule));
             }
-            if (header_title) {
-                if (cur_view == View::Day)
-                    header_title->setText(std::string(kMonthNames[cur_month]) +
-                        " " + std::to_string(cur_day) + ", " +
-                        std::to_string(cur_year));
-                else
-                    header_title->setText(std::string(kMonthNames[cur_month]) +
-                        " " + std::to_string(cur_year));
+            const bool ends = old.repeat != Repeat::Never && old.until != kNoDay;
+            f->repeat = std::make_shared<DropdownWidget>(ways, way, [arrange](int) { arrange(); });
+            f->stop = std::make_shared<DropdownWidget>(std::vector<std::string>{"No end", "Until a day"}, ends ? 1 : 0, [arrange](int) { arrange(); });
+            f->until = std::make_shared<DatePickerWidget>(date(ends ? old.until : day + 30));
+            f->repeat_col = field("Repeats", f->repeat);
+            f->stop_col = field("Until", f->stop);
+            f->until_col = field("Last day", f->until);
+            f->again = row();
+        }
+
+        f->place = std::make_shared<TextInputWidget>(old.place);
+        col->addChild(field("Place", f->place));
+        f->notes = std::make_shared<MultilineTextInputWidget>(old.notes);
+        f->notes->setPadding(8.0f);
+        f->notes->setFontSize(14.0f);
+        f->notes->setBackgroundColor(Color{0.18f, 0.18f, 0.21f, 1.0f});
+        auto notes = std::make_shared<ScrollViewWidget>(f->notes);
+        notes->setFixedSize(0.0f, 96.0f);
+        auto notes_col = field("Notes", notes);
+        f->notes->setAccessibilityLabel("Notes");
+        col->addChild(notes_col);
+
+        f->minutes = {0, 5, 10, 15, 30, 60, 120, 1440, 2880, 10080};
+        if (std::find(f->minutes.begin(), f->minutes.end(), old.reminder) == f->minutes.end())
+            f->minutes.insert(std::lower_bound(f->minutes.begin(), f->minutes.end(), old.reminder), old.reminder);
+        std::vector<std::string> reminders;
+        for (const int m : f->minutes) reminders.push_back(reminderText(m));
+        f->reminder = std::make_shared<DropdownWidget>(reminders, static_cast<int>(std::find(f->minutes.begin(), f->minutes.end(), old.reminder) - f->minutes.begin()));
+        auto reminder_row = row();
+        reminder_row->addChild(field("Reminder", f->reminder));
+
+        f->wrong = label("", 12.0f, {0.95f, 0.55f, 0.45f, 1.0f});
+        auto save = button(old.id ? "Update" : "Save", kBlue, [this] { saveForm(); });
+        auto cancel = button("Cancel", {0.25f, 0.25f, 0.28f, 1.0f}, [this] { rebuild(); });
+        save->setPadding(8.0f);
+        cancel->setPadding(8.0f);
+        auto buttons = std::make_shared<FlexRow>(Widgets{save, cancel, f->wrong});
+        buttons->setCrossAxisAlignment(CrossAxisAlignment::Center);
+        buttons->setGap(12.0f);
+        col->addChild(std::make_shared<Spacer>(0, 4));
+        col->addChild(buttons);
+        f->arrange();
+
+        auto middle = std::make_shared<FlexRow>(Widgets{col});
+        middle->setPadding(16.0f);
+        auto scroll = std::make_shared<ScrollViewWidget>(middle);
+        scroll->setFlexGrow(1.0f);
+        content_->addChild(scroll);
+    }
+
+    void saveForm() {
+        const auto f = form_;
+        const auto dayIn = [](const std::shared_ptr<DatePickerWidget>& p) { const Date d = p->value(); return dayOf(d.year, d.month, d.day); };
+        Event e = f->old;
+        e.title = f->title->text();
+        e.place = f->place->text();
+        e.notes = f->notes->text();
+        e.day = dayIn(f->date);
+        e.all_day = f->all_day->value();
+        e.reminder = f->minutes[static_cast<size_t>(std::max(0, f->reminder->selected()))];
+        if (e.title.find_first_not_of(' ') == std::string::npos) return f->wrong->setText("Enter a title.");
+        if (e.all_day) e.start = e.end = 0;
+        else if (!readClock(f->start->text(), e.start) || !readClock(f->end->text(), e.end)) return f->wrong->setText("Enter the times like 09:30.");
+        if (!f->only) {
+            const int way = f->repeat->selected();
+            if (way < 5) {                               // (the sixth is the rule it had)
+                e.repeat = static_cast<Repeat>(way);
+                e.every = 1;
+                e.weekdays = 0;
+                e.nth = 0;
             }
-            load_events();
+            if (e.repeat != f->old.repeat) e.skipped.clear();
+            e.until = e.repeat != Repeat::Never && f->stop->selected() == 1 ? dayIn(f->until) : kNoDay;
+            if (e.until != kNoDay && e.until < e.day) return f->wrong->setText("The last day is before the first.");
+        }
+        callWithText<CalendarSaved>(kService, e.id ? CalendarOpcode::UpdateEvent : CalendarOpcode::AddEvent, CalendarChange{e.id, f->only ? 1u : 0u, f->day, {}},
+                                    personal::writeAll<Event>({e}), [this, f, day = e.day](const CalendarSaved& r, const std::string&) {
+            if (!r.ok_) return f->wrong->setText(r.id_ ? "Couldn't be saved. Is the disk full?" : "This event was deleted meanwhile.");
+            if (form_ != f || !writing_) return;
+            day_ = day;
+            rebuild();
+            load();
         });
-    prev_btn->setBackgroundColor(Color{0.18f, 0.18f, 0.20f, 1.0f});
+    }
 
-    auto next_btn = std::make_shared<ButtonWidget>(
-        std::make_shared<TextWidget>(" → ", 14.0f),
-        []() {
-            if (cur_view == View::Day) {
-                if (++cur_day > calendar::daysInMonth(cur_year, cur_month)) {
-                    cur_day = 1;
-                    if (++cur_month > 12) { cur_month = 1; ++cur_year; }
-                }
-            } else {
-                if (++cur_month > 12) { cur_month = 1; ++cur_year; }
-                cur_day = 1;
-            }
-            if (header_title) {
-                if (cur_view == View::Day)
-                    header_title->setText(std::string(kMonthNames[cur_month]) +
-                        " " + std::to_string(cur_day) + ", " +
-                        std::to_string(cur_year));
-                else
-                    header_title->setText(std::string(kMonthNames[cur_month]) +
-                        " " + std::to_string(cur_year));
-            }
-            load_events();
+    // ── Calendar files ──────────────────────────────────────────────────────
+    void pickToImport() {
+        auto* bus = XApplication::getBus();
+        if (!bus) return;
+        XFileDialog::pickToOpen(*bus, "Import calendar", "", [this](XFileDialog::Picked p) {
+            if (p.fd) import(std::move(p.fd), p.path);
+            else if (!p.cancelled) status_->setText("Couldn't open that file.");
         });
-    next_btn->setBackgroundColor(Color{0.18f, 0.18f, 0.20f, 1.0f});
+    }
 
-    header_title = std::make_shared<TextWidget>(
-        std::string(kMonthNames[cur_month]) + " " + std::to_string(cur_year),
-        15.0f);
-    header_title->setColor(Color{0.95f, 0.95f, 0.95f, 1.0f});
-    header_title->setFlexGrow(1.0f);
+    // The service reads the one file it's handed (or, of one dragged from elsewhere, its path).
+    void import(fbx::xserver::UniqueFd file, const std::string& path) {
+        auto* bus = XApplication::getBus();
+        if (!bus) return;
+        CalendarImportRequest req{};
+        std::strncpy(req.path_, path.c_str(), sizeof(req.path_) - 1);
+        std::optional<fbx::xserver::UniqueFd> fd;
+        if (file) fd = std::move(file);
+        bus->Call(kService, static_cast<uint32_t>(CalendarOpcode::ImportIcs), {reinterpret_cast<const uint8_t*>(&req), sizeof(req)}, [this](const XBusMessage& m) {
+            CalendarImportResult r{};
+            std::memcpy(&r, m.payload_, sizeof(r));
+            std::string s = r.imported_ ? "Imported " + std::to_string(r.imported_) + (r.imported_ == 1 ? " event." : " events.") : "No events found in that file.";
+            if (r.simplified_) s += " " + std::to_string(r.simplified_) + " of them last several days or repeat in a way Calendar can't: only the first day is here.";
+            status_->setText(s);
+        }, std::move(fd));
+    }
 
-    // View selector buttons
-    auto mk_view_btn = [](const char* label, View v) {
-        auto btn = std::make_shared<ButtonWidget>(
-            std::make_shared<TextWidget>(label, 12.0f),
-            [v]() {
-                cur_view = v;
-                if (header_title) {
-                    if (v == View::Day)
-                        header_title->setText(
-                            std::string(kMonthNames[cur_month]) + " " +
-                            std::to_string(cur_day) + ", " +
-                            std::to_string(cur_year));
-                    else
-                        header_title->setText(
-                            std::string(kMonthNames[cur_month]) + " " +
-                            std::to_string(cur_year));
-                }
-                rebuild_view();
+    void exportAll() {
+        callWithText<CalendarSaved>(kService, CalendarOpcode::ExportIcs, 0u, "", [this](const CalendarSaved& r, const std::string& text) {
+            auto* bus = XApplication::getBus();
+            if (!bus || !r.ok_ || !r.id_) return status_->setText("There are no events to export.");
+            XFileDialog::pickToSave(*bus, "Export calendar", "Calendar.ics", [this, text, n = r.id_](XFileDialog::Picked p) {
+                if (p.cancelled) return;
+                status_->setText(writeWhole(p.fd.get(), text) ? "Exported " + std::to_string(n) + (n == 1 ? " event." : " events.") : "Couldn't write that file.");
             });
-        btn->setBackgroundColor(Color{0.20f, 0.20f, 0.23f, 1.0f});
-        btn->setPadding(6.0f);
-        return btn;
-    };
-
-    auto month_btn = mk_view_btn("Month", View::Month);
-    auto week_btn  = mk_view_btn("Week",  View::Week);
-    auto day_btn   = mk_view_btn("Day",   View::Day);
-
-    // Add Event (from toolbar — uses current date)
-    auto add_btn = std::make_shared<ButtonWidget>(
-        std::make_shared<TextWidget>("+ Event", 12.0f),
-        []() {
-            CalEvent tmpl{};
-            tmpl.year     = (uint16_t)cur_year;
-            tmpl.month    = (uint8_t)cur_month;
-            tmpl.day      = (uint8_t)cur_day;
-            tmpl.hour     = 9;
-            tmpl.end_hour = 10;
-            show_add_edit(tmpl);
         });
-    add_btn->setBackgroundColor(Color{0.22f, 0.50f, 0.22f, 1.0f});
-    add_btn->setPadding(6.0f);
+    }
 
-    // ICS import: the user picks the file, and the service reads that one descriptor.
-    static std::shared_ptr<TextWidget> import_status;
-    import_status = std::make_shared<TextWidget>("", 11.0f);
-    import_status->setColor(Color{0.55f, 0.8f, 0.55f, 1.0f});
+    View view_ = View::Month;
+    int  day_ = 0;                         // the one shown, or in the month or week shown
+    std::vector<OnDay> events_;
+    bool writing_ = false;                 // the form is there: not to be replaced
+    std::shared_ptr<Form> form_;
+    std::shared_ptr<FlexColumn> content_;
+    std::shared_ptr<TextWidget> title_, status_;
+};
 
-    auto import_btn = std::make_shared<ButtonWidget>(
-        std::make_shared<TextWidget>("Import .ics…", 12.0f),
-        []() {
-            if (!g_xbus) return;
-            XFileDialog::pickToOpen(*g_xbus, "Import calendar", "", [](XFileDialog::Picked picked) {
-                if (!g_xbus || !picked.fd) {
-                    if (import_status && !picked.cancelled)
-                        import_status->setText("Couldn't open that file.");
-                    return;
-                }
-                CalendarImportRequest req{};
-                g_xbus->Call("com.freebsdx.Calendar",
-                    static_cast<uint32_t>(CalendarOpcode::ImportIcs),
-                    {reinterpret_cast<const uint8_t*>(&req), sizeof(req)},
-                    [](const XBusMessage& resp) {
-                        CalendarImportResult res{};
-                        std::memcpy(&res, resp.payload_, sizeof(res));
-                        if (import_status)
-                            import_status->setText(res.imported_
-                                ? "Imported " + std::to_string(res.imported_) + " event(s)."
-                                : std::string("No events found in that file."));
-                        load_events();
-                    },
-                    std::move(picked.fd));
-            });
-        });
-    import_btn->setBackgroundColor(Color{0.20f, 0.35f, 0.55f, 1.0f});
-    import_btn->setPadding(6.0f);
+}  // namespace
 
-    auto toolbar = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{
-        prev_btn,
-        std::make_shared<Spacer>(4, 0),
-        next_btn,
-        std::make_shared<Spacer>(8, 0),
-        header_title,
-        std::make_shared<Spacer>(8, 0),
-        month_btn,
-        std::make_shared<Spacer>(4, 0),
-        week_btn,
-        std::make_shared<Spacer>(4, 0),
-        day_btn,
-        std::make_shared<Spacer>(12, 0),
-        add_btn,
-    });
-    toolbar->setCrossAxisAlignment(CrossAxisAlignment::Center);
-    toolbar->setPadding(6.0f);
-    toolbar->setGap(0.0f);
-    toolbar->setBackgroundColor(Color{0.14f, 0.14f, 0.16f, 1.0f});
-    toolbar->setFixedSize(0.0f, 44.0f);   // (no flex-grow: it would take a share of the window's height)
-
-    // ICS import bar
-    auto import_bar = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{
-        import_btn,
-        std::make_shared<Spacer>(8, 0),
-        import_status,
-    });
-    import_bar->setCrossAxisAlignment(CrossAxisAlignment::Center);
-    import_bar->setPadding(4.0f);
-    import_bar->setGap(0.0f);
-    import_bar->setBackgroundColor(Color{0.11f, 0.11f, 0.13f, 1.0f});
-    import_bar->setFixedSize(0.0f, 36.0f);
-
-    // ── Content area ──────────────────────────────────────────────────────────
-    content_area = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{});
-    content_area->setFlexGrow(1.0f);
-    content_area->setBackgroundColor(Color{0.09f, 0.09f, 0.11f, 1.0f});
-
-    // ── Root ──────────────────────────────────────────────────────────────────
-    auto root = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{
-        toolbar,
-        std::make_shared<DividerWidget>(1.0f),
-        import_bar,
-        std::make_shared<DividerWidget>(0.5f),
-        content_area,
-    });
-    root->setGap(0.0f);
-    root->setBackgroundColor(Color{0.09f, 0.09f, 0.11f, 1.0f});
-
-    return XApplication::Run(root, "/tmp/freebsdx.sock", /*sandboxed=*/false,
-                             /*is_shell=*/false,
-        [](XBusClient& xbus) {
-            g_xbus = &xbus;
-            XApplication::setTitle("Calendar");
-
-            // Subscribe to EventReminder broadcasts → fire notification
-            xbus.OnBroadcast([](const XBusMessage& msg) {
-                if (std::strcmp(msg.service_name_, "com.freebsdx.Calendar") != 0) return;
-                if (msg.opcode_ !=
-                    static_cast<uint32_t>(CalendarOpcode::EventReminder)) return;
-
-                CalendarEventPage ep{};
-                std::memcpy(&ep, msg.payload_, sizeof(ep));
-                ep.title_[sizeof(ep.title_) - 1] = '\0';
-
-                // Post notification via com.freebsdx.Notification
-                // (g_xbus is available here)
-                NotificationPayload note{};
-                std::strncpy(note.title_, "Upcoming Event", sizeof(note.title_)-1);
-                std::snprintf(note.message_, sizeof(note.message_)-1,
-                    "%s at %02d:%02d", ep.title_, ep.hour_, ep.minute_);
-                note.timeout_ms_ = 8000;
-                g_xbus->Call("com.freebsdx.Notification",
-                    static_cast<uint32_t>(NotificationOpcode::Post),
-                    {reinterpret_cast<const uint8_t*>(&note), sizeof(note)},
-                    nullptr);
-            });
-
-            // Accept drag-and-drop of .ics files from Files app
-            XApplication::setOnDrop("text/uri-list",
-                [](float, float, const std::string& data) {
-                    if (!g_xbus) return;
-                    std::string path = data;
-                    while (!path.empty() &&
-                           (path.back()=='\n' || path.back()=='\r'))
-                        path.pop_back();
-                    if (path.starts_with("file://")) path = path.substr(7);
-                    if (!path.ends_with(".ics")) return;
-                    CalendarImportRequest req{};
-                    std::strncpy(req.path_, path.c_str(), sizeof(req.path_)-1);
-                    g_xbus->Call("com.freebsdx.Calendar",
-                        static_cast<uint32_t>(CalendarOpcode::ImportIcs),
-                        {reinterpret_cast<const uint8_t*>(&req), sizeof(req)},
-                        [](const XBusMessage& resp) {
-                            if (import_status && resp.opcode_ ==
-                                static_cast<uint32_t>(CalendarOpcode::ImportIcs)) {
-                                CalendarImportResult res{};
-                                std::memcpy(&res, resp.payload_, sizeof(res));
-                                import_status->setText(
-                                    "Imported " +
-                                    std::to_string(res.imported_) +
-                                    " event(s) via drag-and-drop.");
-                            }
-                            load_events();
-                        });
-                });
-
-            // Initial load
-            load_events();
-            rebuild_view();
-        });
+int main(int, char**) {
+    static Calendar calendar;
+    return XApplication::Run(calendar.build(), "/tmp/freebsdx.sock", /*sandboxed=*/false, /*is_shell=*/false,
+                             [](XBusClient& xbus) { calendar.start(xbus); });
 }
