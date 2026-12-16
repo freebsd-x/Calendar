@@ -140,8 +140,17 @@ public:
         return root;
     }
 
-    void start(XBusClient& xbus) {
+    void start(XBusClient& xbus, const std::string& what) {
         XApplication::setTitle("Calendar");
+        const auto show = [this](const std::string& w) {            // "event:12@2026-12-16": that day
+            const size_t at = w.find('@');
+            const int day = w.starts_with("event:") && at != std::string::npos ? personal::dayFrom(std::string_view(w).substr(at + 1)) : kNoDay;
+            if (day == kNoDay) return;
+            if (writing_) status_->setText("Save or cancel the event first.");
+            else openDay(day);
+        };
+        XApplication::setOnOpen(show);
+        show(what);
         xbus.OnBroadcast([this](const XBusMessage& m) {
             const auto is = [&m](const char* service, auto op) { return std::strcmp(m.service_name_, service) == 0 && m.opcode_ == static_cast<uint32_t>(op); };
             if (is(kService, CalendarOpcode::Changed) || is("com.freebsdx.Contacts", ContactsOpcode::ContactChanged)) load();
@@ -619,8 +628,10 @@ private:
 
 }  // namespace
 
-int main(int, char**) {
+int main(int argc, char** argv) {
+    std::string open;                                   // --open <what>: from a notification or the search
+    for (int i = 1; i + 1 < argc; ++i) if (std::strcmp(argv[i], "--open") == 0) open = argv[i + 1];
     static Calendar calendar;
     return XApplication::Run(calendar.build(), "/tmp/freebsdx.sock", /*sandboxed=*/false, /*is_shell=*/false,
-                             [](XBusClient& xbus) { calendar.start(xbus); });
+                             [open](XBusClient& xbus) { calendar.start(xbus, open); });
 }
