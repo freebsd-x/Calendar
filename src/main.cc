@@ -371,6 +371,7 @@ int main(int argc, char** argv) {
                 auto lbl = std::make_shared<TextWidget>(kDayAbbr[i], 11.0f);
                 lbl->setColor(Color{0.6f, 0.6f, 0.6f, 1.0f});
                 lbl->setFlexGrow(1.0f);
+                lbl->setFlexBasis(0.0f);   // seven equal columns, whatever is in them
                 dow_row->addChild(lbl);
             }
             dow_row->setCrossAxisAlignment(CrossAxisAlignment::Center);
@@ -397,8 +398,9 @@ int main(int argc, char** argv) {
             auto flush_row = [&]() {
                 // Pad remaining cells in row with empty spacers
                 while (cell % 7 != 0) {
-                    auto pad = std::make_shared<Spacer>(0, 0);
+                    auto pad = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{});   // (a Spacer ignores grow and basis)
                     pad->setFlexGrow(1.0f);
+                    pad->setFlexBasis(0.0f);
                     week_row->addChild(pad);
                     ++cell;
                 }
@@ -412,8 +414,11 @@ int main(int argc, char** argv) {
 
             // Leading empty cells
             for (int i = 0; i < first_dow; ++i) {
-                auto pad = std::make_shared<Spacer>(0, 0);
+                // An empty cell, as wide as a day (basis 0 and grow, as every cell):
+                // it had no width, and the 1st came under Sunday whatever day it was.
+                auto pad = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{});   // (a Spacer ignores grow and basis)
                 pad->setFlexGrow(1.0f);
+                pad->setFlexBasis(0.0f);
                 week_row->addChild(pad);
                 ++cell;
             }
@@ -465,6 +470,7 @@ int main(int argc, char** argv) {
                     ? Color{0.12f, 0.20f, 0.30f, 1.0f}
                     : Color{0.10f, 0.10f, 0.12f, 1.0f});
                 day_btn->setFlexGrow(1.0f);
+                day_btn->setFlexBasis(0.0f);
 
                 week_row->addChild(day_btn);
                 ++cell;
@@ -502,6 +508,7 @@ int main(int argc, char** argv) {
                 auto lbl = std::make_shared<TextWidget>(buf, 11.0f);
                 lbl->setColor(Color{0.7f, 0.7f, 0.7f, 1.0f});
                 lbl->setFlexGrow(1.0f);
+                lbl->setFlexBasis(0.0f);
                 col_hdr->addChild(lbl);
             }
             col_hdr->setBackgroundColor(Color{0.13f, 0.13f, 0.15f, 1.0f});
@@ -554,6 +561,7 @@ int main(int argc, char** argv) {
                         [cy, cm, cd](){ open_day(cy, cm, cd); });
                     cell_btn->setBackgroundColor(bg);
                     cell_btn->setFlexGrow(1.0f);
+                    cell_btn->setFlexBasis(0.0f);
                     hr_row->addChild(std::make_shared<DividerWidget>());
                     hr_row->addChild(cell_btn);
                 }
