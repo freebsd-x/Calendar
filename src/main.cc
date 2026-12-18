@@ -26,6 +26,7 @@
 #include <sstream>
 #include <string>
 #include <vector>
+#include "shared/icons.h"
 
 using namespace fbx::xkit;
 using namespace fbx::shared;
@@ -106,8 +107,8 @@ public:
         day_ = today();
         title_ = label("", 15.0f, {0.95f, 0.95f, 0.95f, 1.0f});
         title_->setFlexGrow(1.0f);
-        auto prev = button(" ← ", {0.18f, 0.18f, 0.20f, 1.0f}, [this] { step(-1); });
-        auto next = button(" → ", {0.18f, 0.18f, 0.20f, 1.0f}, [this] { step(1); });
+        auto prev = button(" " ICON_ARROW_LEFT " ", {0.18f, 0.18f, 0.20f, 1.0f}, [this] { step(-1); });
+        auto next = button(" " ICON_ARROW_RIGHT " ", {0.18f, 0.18f, 0.20f, 1.0f}, [this] { step(1); });
         prev->setAccessibilityLabel("Previous");
         next->setAccessibilityLabel("Next");
         auto toolbar = std::make_shared<FlexRow>(Widgets{
@@ -324,12 +325,12 @@ private:
             const Event& e = o.event;
             auto when = label(e.all_day ? "All day" : clockText(e.start) + "–" + clockText(e.end), 11.0f, {0.62f, 0.62f, 0.62f, 1.0f});
             when->setFixedSize(90.0f, 0.0f);
-            auto name = label(e.birthday ? "🎂 " + e.title : e.title, 13.0f, {0.9f, 0.9f, 0.9f, 1.0f});
+            auto name = label(e.birthday ? ICON_CAKE " " + e.title : e.title, 13.0f, {0.9f, 0.9f, 0.9f, 1.0f});
             name->setFlexGrow(1.0f);
             auto row = std::make_shared<FlexRow>(Widgets{when, name});
             if (!e.birthday) {                             // (that one is changed in Contacts)
                 row->addChild(button(" Edit ", kGrey, [this, o] { edit(o); }));
-                auto del = button(" ✕ ", kRed, [this, o] { askToDelete(o); });
+                auto del = button(" " ICON_CLOSE " ", kRed, [this, o] { askToDelete(o); });
                 del->setAccessibilityLabel("Delete " + e.title);
                 row->addChild(del);
             }
@@ -349,8 +350,8 @@ private:
                     block->addChild(label("  " + s, 11.0f, {0.55f, 0.70f, 0.55f, 1.0f}));
                 }
             };
-            if (!e.place.empty()) more("📍 " + e.place);
-            if (e.repeat != Repeat::Never && !e.birthday) more("↻ " + personal::repeatText(e));
+            if (!e.place.empty()) more(ICON_PLACE " " + e.place);
+            if (e.repeat != Repeat::Never && !e.birthday) more(ICON_REFRESH " " + personal::repeatText(e));
             if (e.reminder) more("Reminder: " + reminderText(e.reminder));
             more(e.notes);
             if (block->children().size() > 1) block->addChild(std::make_shared<Spacer>(0, 6));
