@@ -75,9 +75,10 @@ bool readClock(std::string t, int& minutes) {
     minutes = h * 60 + m;
     return h >= 0 && h < 24 && m >= 0 && m < 60;
 }
+// (-1: as it starts)
 std::string reminderText(int minutes) {
     const auto n = [](int v, const char* unit) { return std::to_string(v) + " " + unit + (v == 1 ? "" : "s") + " before"; };
-    return !minutes ? "None" : minutes % 10080 == 0 ? n(minutes / 10080, "week") : minutes % 1440 == 0 ? n(minutes / 1440, "day")
+    return minutes < 0 ? "At the time of the event" : !minutes ? "None" : minutes % 10080 == 0 ? n(minutes / 10080, "week") : minutes % 1440 == 0 ? n(minutes / 1440, "day")
          : minutes % 60 == 0 ? n(minutes / 60, "hour") : n(minutes, "minute");
 }
 
@@ -352,7 +353,7 @@ private:
             };
             if (!e.place.empty()) more(ICON_PLACE " " + e.place);
             if (e.repeat != Repeat::Never && !e.birthday) more(ICON_REFRESH " " + personal::repeatText(e));
-            if (e.reminder) more("Reminder: " + reminderText(e.reminder));
+            if (personal::reminds(e)) more("Reminder: " + reminderText(e.remind_at_start ? -1 : e.reminder));
             more(e.notes);
             if (block->children().size() > 1) block->addChild(std::make_shared<Spacer>(0, 6));
             col->addChild(block);
@@ -517,12 +518,13 @@ private:
         f->notes->setAccessibilityLabel("Notes");
         col->addChild(notes_col);
 
-        f->minutes = {0, 5, 10, 15, 30, 60, 120, 1440, 2880, 10080};
-        if (std::find(f->minutes.begin(), f->minutes.end(), old.reminder) == f->minutes.end())
-            f->minutes.insert(std::lower_bound(f->minutes.begin(), f->minutes.end(), old.reminder), old.reminder);
+        f->minutes = {0, -1, 5, 10, 15, 30, 60, 120, 1440, 2880, 10080};     // (-1: at the time of the event)
+        const int was = old.remind_at_start ? -1 : old.reminder;
+        if (std::find(f->minutes.begin(), f->minutes.end(), was) == f->minutes.end())
+            f->minutes.insert(std::lower_bound(f->minutes.begin() + 2, f->minutes.end(), was), was);
         std::vector<std::string> reminders;
         for (const int m : f->minutes) reminders.push_back(reminderText(m));
-        f->reminder = std::make_shared<DropdownWidget>(reminders, static_cast<int>(std::find(f->minutes.begin(), f->minutes.end(), old.reminder) - f->minutes.begin()));
+        f->reminder = std::make_shared<DropdownWidget>(reminders, static_cast<int>(std::find(f->minutes.begin(), f->minutes.end(), was) - f->minutes.begin()));
         auto reminder_row = row();
         reminder_row->addChild(field("Reminder", f->reminder));
 
@@ -554,7 +556,9 @@ private:
         e.notes = f->notes->text();
         e.day = dayIn(f->date);
         e.all_day = f->all_day->value();
-        e.reminder = f->minutes[static_cast<size_t>(std::max(0, f->reminder->selected()))];
+        const int reminder = f->minutes[static_cast<size_t>(std::max(0, f->reminder->selected()))];
+        e.reminder = std::max(reminder, 0);
+        e.remind_at_start = reminder < 0;
         if (e.title.find_first_not_of(' ') == std::string::npos) return f->wrong->setText("Enter a title.");
         if (e.all_day) e.start = e.end = 0;
         else if (!readClock(f->start->text(), e.start) || !readClock(f->end->text(), e.end)) return f->wrong->setText("Enter the times like 09:30.");
