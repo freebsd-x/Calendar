@@ -14,6 +14,7 @@
 #include "xkit/file_dialog.h"
 #include "xkit/text_call.h"
 #include "xkit/toast.h"
+#include "xkit/translator.h"
 #include "xkit/xbus_client.h"
 #include "shared/personal_data.h"
 #include "shared/protocol.h"
@@ -77,18 +78,42 @@ bool readClock(std::string t, int& minutes) {
 }
 // (-1: as it starts)
 std::string reminderText(int minutes) {
-    const auto n = [](int v, const char* unit) { return std::to_string(v) + " " + unit + (v == 1 ? "" : "s") + " before"; };
-    return minutes < 0 ? "At the time of the event" : !minutes ? "None" : minutes % 10080 == 0 ? n(minutes / 10080, "week") : minutes % 1440 == 0 ? n(minutes / 1440, "day")
+    using fbx::xkit::tr;
+    const auto n = [](int v, const char* unit) {
+        return fbx::xkit::trf(std::string("{0} ") + unit + (v == 1 ? "" : "s") + " before", {std::to_string(v)});
+    };
+    return minutes < 0 ? tr("At the time of the event") : !minutes ? tr("None") : minutes % 10080 == 0 ? n(minutes / 10080, "week") : minutes % 1440 == 0 ? n(minutes / 1440, "day")
          : minutes % 60 == 0 ? n(minutes / 60, "hour") : n(minutes, "minute");
 }
 
+// How an event repeats, in the desktop's language ("Every week on Sat and Sun"; 매주 토, 일요일).
+std::string repeatShown(const Event& e) {
+    if (!fbx::xkit::korean() || e.repeat == Repeat::Never) return personal::repeatText(e);
+    static constexpr const char* kDay[] = {"일", "월", "화", "수", "목", "금", "토"};
+    static constexpr const char* kUnit[] = {"", "일", "주", "개월", "년"};
+    static constexpr const char* kEach[] = {"", "매일", "매주", "매월", "매년"};
+    const int u = static_cast<int>(e.repeat);
+    std::string s = e.every > 1 ? std::to_string(e.every) + kUnit[u] + "마다" : kEach[u];
+    if (e.repeat == Repeat::Weekly && e.weekdays) {
+        std::string on;
+        for (int i = 1; i <= 7; ++i) if (e.weekdays >> (i % 7) & 1) on += (on.empty() ? "" : ", ") + std::string(kDay[i % 7]);
+        s += " " + on + "요일";
+    }
+    if (e.repeat == Repeat::Monthly && e.nth) {
+        static constexpr const char* kNth[] = {"마지막", "", "첫째", "둘째", "셋째", "넷째", "다섯째"};
+        s += std::string(" ") + kNth[e.nth + 1] + " " + kDay[weekdayOf(e.day)] + "요일";
+    }
+    if (e.until != kNoDay) s += ", " + personal::dayText(e.until) + "까지";
+    return s;
+}
+
 std::shared_ptr<TextWidget> label(const std::string& text, float size, Color color) {
-    auto t = std::make_shared<TextWidget>(text, size);
+    auto t = std::make_shared<TextWidget>(fbx::xkit::tr(text), size);   // (in the desktop's language)
     t->setColor(color);
     return t;
 }
 std::shared_ptr<ButtonWidget> button(const std::string& text, Color color, std::function<void()> done) {
-    auto b = std::make_shared<ButtonWidget>(std::make_shared<TextWidget>(text, 12.0f), std::move(done));
+    auto b = std::make_shared<ButtonWidget>(std::make_shared<TextWidget>(fbx::xkit::tr(text), 12.0f), std::move(done));
     b->setBackgroundColor(color);
     b->setBorderRadius(6.0f);
     b->setPadding(6.0f);
@@ -110,8 +135,8 @@ public:
         title_->setFlexGrow(1.0f);
         auto prev = button(" " ICON_ARROW_LEFT " ", {0.18f, 0.18f, 0.20f, 1.0f}, [this] { step(-1); });
         auto next = button(" " ICON_ARROW_RIGHT " ", {0.18f, 0.18f, 0.20f, 1.0f}, [this] { step(1); });
-        prev->setAccessibilityLabel("Previous");
-        next->setAccessibilityLabel("Next");
+        prev->setAccessibilityLabel(fbx::xkit::tr("Previous"));
+        next->setAccessibilityLabel(fbx::xkit::tr("Next"));
         auto toolbar = std::make_shared<FlexRow>(Widgets{
             prev, next, std::make_shared<Spacer>(4, 0), title_, std::make_shared<Spacer>(4, 0),
             button("Month", kGrey, [this] { show(View::Month); }), button("Week", kGrey, [this] { show(View::Week); }),
@@ -143,12 +168,12 @@ public:
     }
 
     void start(XBusClient& xbus, const std::string& what) {
-        XApplication::setTitle("Calendar");
+        XApplication::setTitle(fbx::xkit::tr("Calendar"));
         const auto show = [this](const std::string& w) {            // "event:12@2026-12-16": that day
             const size_t at = w.find('@');
             const int day = w.starts_with("event:") && at != std::string::npos ? personal::dayFrom(std::string_view(w).substr(at + 1)) : kNoDay;
             if (day == kNoDay) return;
-            if (writing_) status_->setText("Save or cancel the event first.");
+            if (writing_) status_->setText(fbx::xkit::tr("Save or cancel the event first."));
             else openDay(day);
         };
         XApplication::setOnOpen(show);
@@ -161,7 +186,7 @@ public:
             std::string path = uri.substr(0, uri.find_first_of("\r\n"));
             if (path.starts_with("file://")) path = path.substr(7);
             if (path.ends_with(".ics")) import(XApplication::takeDroppedFile(), path);
-            else status_->setText("Drop a calendar file (.ics) here.");
+            else status_->setText(fbx::xkit::tr("Drop a calendar file (.ics) here."));
         });
         load();
     }
@@ -213,7 +238,8 @@ private:
     void rebuild() {
         writing_ = false;
         const auto d = dateOf(day_);
-        title_->setText(std::string(kMonthNames[d.month]) + " " + (view_ == View::Day ? std::to_string(d.day) + ", " : "") + std::to_string(d.year));
+        title_->setText(fbx::xkit::korean() ? std::to_string(d.year) + "년 " + std::to_string(d.month) + "월" + (view_ == View::Day ? " " + std::to_string(d.day) + "일" : "")
+                                             : std::string(kMonthNames[d.month]) + " " + (view_ == View::Day ? std::to_string(d.day) + ", " : "") + std::to_string(d.year));
         content_->clearChildren();
         if (view_ == View::Month) showMonth();
         else if (view_ == View::Week) showWeek();
@@ -263,7 +289,8 @@ private:
             inside->setFlexGrow(1.0f);
             auto b = std::make_shared<ButtonWidget>(inside, [this, day] { openDay(day); });
             b->setBackgroundColor(day == now ? Color{0.12f, 0.20f, 0.30f, 1.0f} : Color{0.10f, 0.10f, 0.12f, 1.0f});
-            b->setAccessibilityLabel(std::string(kMonthNames[d.month]) + " " + std::to_string(day - first + 1) + (many ? ", " + std::to_string(many) + (many == 1 ? " event" : " events") : ""));
+            b->setAccessibilityLabel((fbx::xkit::korean() ? std::to_string(d.month) + "월 " + std::to_string(day - first + 1) + "일" : std::string(kMonthNames[d.month]) + " " + std::to_string(day - first + 1))
+                                    + (many ? ", " + fbx::xkit::trf(many == 1 ? "{0} event" : "{0} events", {std::to_string(many)}) : ""));
             week->addChild(column(b));
         }
     }
@@ -283,7 +310,7 @@ private:
         const int sunday = day_ - weekdayOf(day_);
         auto names = std::make_shared<FlexRow>(Widgets{std::make_shared<ContainerWidget>(40.0f, 0.0f, nullptr)});
         for (int i = 0; i < 7; ++i) {
-            auto l = label(std::string(kDayAbbr[i]) + " " + std::to_string(dateOf(sunday + i).day), 11.0f,
+            auto l = label(fbx::xkit::korean() ? std::to_string(dateOf(sunday + i).day) + " " + fbx::xkit::tr(kDayAbbr[i]) : std::string(kDayAbbr[i]) + " " + std::to_string(dateOf(sunday + i).day), 11.0f,
                            sunday + i == today() ? Color{0.3f, 0.7f, 1.0f, 1.0f} : Color{0.7f, 0.7f, 0.7f, 1.0f});
             names->addChild(column(l));
         }
@@ -308,7 +335,7 @@ private:
         const bool some = std::any_of(events_.begin(), events_.end(), [&](const OnDay& o) { return o.event.all_day && o.day >= sunday && o.day < sunday + 7; });
         if (some) line("All day", [](const Event& e) { return e.all_day; });
         for (int h = 0; h < 24; ++h)
-            line(std::to_string(h % 12 ? h % 12 : 12) + (h < 12 ? " AM" : " PM"), [h](const Event& e) { return !e.all_day && e.start / 60 == h; });
+            line(fbx::xkit::korean() ? std::string(h < 12 ? "오전 " : "오후 ") + std::to_string(h % 12 ? h % 12 : 12) + "시" : std::to_string(h % 12 ? h % 12 : 12) + (h < 12 ? " AM" : " PM"), [h](const Event& e) { return !e.all_day && e.start / 60 == h; });
         auto scroll = std::make_shared<ScrollViewWidget>(hours);
         scroll->setFlexGrow(1.0f);
         content_->addChild(scroll);
@@ -330,9 +357,9 @@ private:
             name->setFlexGrow(1.0f);
             auto row = std::make_shared<FlexRow>(Widgets{when, name});
             if (!e.birthday) {                             // (that one is changed in Contacts)
-                row->addChild(button(" Edit ", kGrey, [this, o] { edit(o); }));
+                row->addChild(button(" " + fbx::xkit::tr("Edit") + " ", kGrey, [this, o] { edit(o); }));
                 auto del = button(" " ICON_CLOSE " ", kRed, [this, o] { askToDelete(o); });
-                del->setAccessibilityLabel("Delete " + e.title);
+                del->setAccessibilityLabel(fbx::xkit::trf("Delete {0}", {e.title}));
                 row->addChild(del);
             }
             row->setCrossAxisAlignment(CrossAxisAlignment::Center);
@@ -352,8 +379,8 @@ private:
                 }
             };
             if (!e.place.empty()) more(ICON_PLACE " " + e.place);
-            if (e.repeat != Repeat::Never && !e.birthday) more(ICON_REFRESH " " + personal::repeatText(e));
-            if (personal::reminds(e)) more("Reminder: " + reminderText(e.remind_at_start ? -1 : e.reminder));
+            if (e.repeat != Repeat::Never && !e.birthday) more(ICON_REFRESH " " + repeatShown(e));
+            if (personal::reminds(e)) more(fbx::xkit::tr("Reminder:") + " " + reminderText(e.remind_at_start ? -1 : e.reminder));
             more(e.notes);
             if (block->children().size() > 1) block->addChild(std::make_shared<Spacer>(0, 6));
             col->addChild(block);
@@ -391,13 +418,13 @@ private:
         const auto remove = [this, o](bool only) {
             callWithText<CalendarSaved>(kService, CalendarOpcode::DeleteEvent, CalendarChange{o.event.id, only ? 1u : 0u, o.day, {}}, "",
                                         [this](const CalendarSaved& r, const std::string&) {
-                if (r.id_ && !r.ok_) status_->setText("The change couldn't be saved. Is the disk full?");
+                if (r.id_ && !r.ok_) status_->setText(fbx::xkit::tr("The change couldn't be saved. Is the disk full?"));
                 load();
             });
         };
         const std::string name = "\"" + personal::cut(o.event.title, 60) + "\"";
-        if (o.event.repeat == Repeat::Never) return (void)Dialog::confirm("Delete this event?", name + " will be gone for good.", "Delete", [remove] { remove(false); });
-        Dialog::show("Delete which?", name + " repeats.", {{"Cancel", nullptr, false}, {"All of them", [remove] { remove(false); }, false},
+        if (o.event.repeat == Repeat::Never) return (void)Dialog::confirm("Delete this event?", fbx::xkit::trf("{0} will be gone for good.", {name}), "Delete", [remove] { remove(false); });
+        Dialog::show("Delete which?", fbx::xkit::trf("{0} repeats.", {name}), {{"Cancel", nullptr, false}, {"All of them", [remove] { remove(false); }, false},
                                                            {"Only this one", [remove] { remove(true); }, true}});
     }
 
@@ -452,7 +479,7 @@ private:
         col->addChild(label(!old.id ? "New Event" : only ? "Edit Only This One" : old.repeat != Repeat::Never ? "Edit All of Them" : "Edit Event", 16.0f, {0.95f, 0.95f, 0.95f, 1.0f}));
 
         const auto field = [](const std::string& text, const std::shared_ptr<Widget>& what) {
-            what->setAccessibilityLabel(text);
+            what->setAccessibilityLabel(fbx::xkit::tr(text));
             auto c = std::make_shared<FlexColumn>(Widgets{label(text, 12.0f, {0.7f, 0.7f, 0.7f, 1.0f}), what});
             c->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
             c->setGap(3.0f);
@@ -480,7 +507,7 @@ private:
         f->end_col = field("Ends", f->end);
         f->when = row();
         f->all_day = std::make_shared<SwitchWidget>(old.all_day, [arrange](bool) { arrange(); });
-        f->all_day->setAccessibilityLabel("All day");
+        f->all_day->setAccessibilityLabel(fbx::xkit::tr("All day"));
         auto all_day = std::make_shared<FlexRow>(Widgets{f->all_day, label("All day", 12.0f, {0.7f, 0.7f, 0.7f, 1.0f})});
         all_day->setCrossAxisAlignment(CrossAxisAlignment::Center);
         all_day->setGap(8.0f);
@@ -489,6 +516,7 @@ private:
         // The simple ways to repeat, and the one it has if that's another (from a file).
         if (!only) {
             std::vector<std::string> ways{"Never", "Every day", "Every week", "Every month", "Every year"};
+        for (auto& w : ways) w = fbx::xkit::tr(w);
             int way = static_cast<int>(old.repeat);
             if (f->special()) {
                 Event rule = old;
@@ -498,7 +526,7 @@ private:
             }
             const bool ends = old.repeat != Repeat::Never && old.until != kNoDay;
             f->repeat = std::make_shared<DropdownWidget>(ways, way, [arrange](int) { arrange(); });
-            f->stop = std::make_shared<DropdownWidget>(std::vector<std::string>{"No end", "Until a day"}, ends ? 1 : 0, [arrange](int) { arrange(); });
+            f->stop = std::make_shared<DropdownWidget>(std::vector<std::string>{fbx::xkit::tr("No end"), fbx::xkit::tr("Until a day")}, ends ? 1 : 0, [arrange](int) { arrange(); });
             f->until = std::make_shared<DatePickerWidget>(date(ends ? old.until : day + 30));
             f->repeat_col = field("Repeats", f->repeat);
             f->stop_col = field("Until", f->stop);
@@ -515,7 +543,7 @@ private:
         auto notes = std::make_shared<ScrollViewWidget>(f->notes);
         notes->setFixedSize(0.0f, 96.0f);
         auto notes_col = field("Notes", notes);
-        f->notes->setAccessibilityLabel("Notes");
+        f->notes->setAccessibilityLabel(fbx::xkit::tr("Notes"));
         col->addChild(notes_col);
 
         f->minutes = {0, -1, 5, 10, 15, 30, 60, 120, 1440, 2880, 10080};     // (-1: at the time of the event)
@@ -559,9 +587,9 @@ private:
         const int reminder = f->minutes[static_cast<size_t>(std::max(0, f->reminder->selected()))];
         e.reminder = std::max(reminder, 0);
         e.remind_at_start = reminder < 0;
-        if (e.title.find_first_not_of(' ') == std::string::npos) return f->wrong->setText("Enter a title.");
+        if (e.title.find_first_not_of(' ') == std::string::npos) return f->wrong->setText(fbx::xkit::tr("Enter a title."));
         if (e.all_day) e.start = e.end = 0;
-        else if (!readClock(f->start->text(), e.start) || !readClock(f->end->text(), e.end)) return f->wrong->setText("Enter the times like 09:30.");
+        else if (!readClock(f->start->text(), e.start) || !readClock(f->end->text(), e.end)) return f->wrong->setText(fbx::xkit::tr("Enter the times like 09:30."));
         if (!f->only) {
             const int way = f->repeat->selected();
             if (way < 5) {                               // (the sixth is the rule it had)
@@ -572,11 +600,11 @@ private:
             }
             if (e.repeat != f->old.repeat) e.skipped.clear();
             e.until = e.repeat != Repeat::Never && f->stop->selected() == 1 ? dayIn(f->until) : kNoDay;
-            if (e.until != kNoDay && e.until < e.day) return f->wrong->setText("The last day is before the first.");
+            if (e.until != kNoDay && e.until < e.day) return f->wrong->setText(fbx::xkit::tr("The last day is before the first."));
         }
         callWithText<CalendarSaved>(kService, e.id ? CalendarOpcode::UpdateEvent : CalendarOpcode::AddEvent, CalendarChange{e.id, f->only ? 1u : 0u, f->day, {}},
                                     personal::writeAll<Event>({e}), [this, f, day = e.day](const CalendarSaved& r, const std::string&) {
-            if (!r.ok_) return f->wrong->setText(r.id_ ? "Couldn't be saved. Is the disk full?" : "This event was deleted meanwhile.");
+            if (!r.ok_) return f->wrong->setText(fbx::xkit::tr(r.id_ ? "Couldn't be saved. Is the disk full?" : "This event was deleted meanwhile."));
             if (form_ != f || !writing_) return;
             day_ = day;
             rebuild();
@@ -588,9 +616,9 @@ private:
     void pickToImport() {
         auto* bus = XApplication::getBus();
         if (!bus) return;
-        XFileDialog::pickToOpen(*bus, "Import calendar", "", [this](XFileDialog::Picked p) {
+        XFileDialog::pickToOpen(*bus, fbx::xkit::tr("Import calendar"), "", [this](XFileDialog::Picked p) {
             if (p.fd) import(std::move(p.fd), p.path);
-            else if (!p.cancelled) status_->setText("Couldn't open that file.");
+            else if (!p.cancelled) status_->setText(fbx::xkit::tr("Couldn't open that file."));
         });
     }
 
@@ -605,8 +633,8 @@ private:
         bus->Call(kService, static_cast<uint32_t>(CalendarOpcode::ImportIcs), {reinterpret_cast<const uint8_t*>(&req), sizeof(req)}, [this](const XBusMessage& m) {
             CalendarImportResult r{};
             std::memcpy(&r, m.payload_, sizeof(r));
-            std::string s = r.imported_ ? "Imported " + std::to_string(r.imported_) + (r.imported_ == 1 ? " event." : " events.") : "No events found in that file.";
-            if (r.simplified_) s += " " + std::to_string(r.simplified_) + " of them last several days or repeat in a way Calendar can't: only the first day is here.";
+            std::string s = r.imported_ ? fbx::xkit::trf(r.imported_ == 1 ? "Imported {0} event." : "Imported {0} events.", {std::to_string(r.imported_)}) : fbx::xkit::tr("No events found in that file.");
+            if (r.simplified_) s += " " + fbx::xkit::trf("{0} of them last several days or repeat in a way Calendar can't: only the first day is here.", {std::to_string(r.simplified_)});
             status_->setText(s);
         }, std::move(fd));
     }
@@ -614,10 +642,10 @@ private:
     void exportAll() {
         callWithText<CalendarSaved>(kService, CalendarOpcode::ExportIcs, 0u, "", [this](const CalendarSaved& r, const std::string& text) {
             auto* bus = XApplication::getBus();
-            if (!bus || !r.ok_ || !r.id_) return status_->setText("There are no events to export.");
-            XFileDialog::pickToSave(*bus, "Export calendar", "Calendar.ics", [this, text, n = r.id_](XFileDialog::Picked p) {
+            if (!bus || !r.ok_ || !r.id_) return status_->setText(fbx::xkit::tr("There are no events to export."));
+            XFileDialog::pickToSave(*bus, fbx::xkit::tr("Export calendar"), "Calendar.ics", [this, text, n = r.id_](XFileDialog::Picked p) {
                 if (p.cancelled) return;
-                status_->setText(writeWhole(p.fd.get(), text) ? "Exported " + std::to_string(n) + (n == 1 ? " event." : " events.") : "Couldn't write that file.");
+                status_->setText(writeWhole(p.fd.get(), text) ? fbx::xkit::trf(n == 1 ? "Exported {0} event." : "Exported {0} events.", {std::to_string(n)}) : fbx::xkit::tr("Couldn't write that file."));
             });
         });
     }
