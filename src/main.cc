@@ -43,7 +43,12 @@ namespace {
 constexpr const char* kService = "com.freebsdx.Calendar";
 constexpr const char* kMonthNames[] = {"", "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"};
 constexpr const char* kDayAbbr[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
-constexpr Color kGreen{0.22f, 0.50f, 0.22f, 1.0f}, kGrey{0.20f, 0.20f, 0.23f, 1.0f}, kBlue{0.22f, 0.50f, 0.85f, 1.0f}, kRed{0.35f, 0.12f, 0.12f, 1.0f};
+// Buttons by what they do (docs/DESIGN.md): the main one the accent's fill, a plain one
+// raised, deleting the danger fill. Colours are the theme's roles, so light mode is light.
+constexpr ThemeRole kGreen = ThemeRole::AccentFill, kGrey = ThemeRole::SurfaceRaised, kBlue = ThemeRole::AccentFill,
+                    kRed = ThemeRole::DangerFill;
+// An event's kind: its own colour (a category, not the accent), as a dot and as a tint.
+constexpr Color kBirthday{0.90f, 0.55f, 0.75f, 1.0f}, kEvent{0.40f, 0.75f, 0.40f, 1.0f};
 
 using Widgets = std::vector<std::shared_ptr<Widget>>;
 
@@ -112,10 +117,17 @@ std::shared_ptr<TextWidget> label(const std::string& text, float size, Color col
     t->setColor(color);
     return t;
 }
-std::shared_ptr<ButtonWidget> button(const std::string& text, Color color, std::function<void()> done) {
-    auto b = std::make_shared<ButtonWidget>(std::make_shared<TextWidget>(fbx::xkit::tr(text), 12.0f), std::move(done));
-    b->setBackgroundColor(color);
-    b->setBorderRadius(6.0f);
+std::shared_ptr<TextWidget> label(const std::string& text, float size, ThemeRole role) {
+    auto t = std::make_shared<TextWidget>(fbx::xkit::tr(text), size);
+    t->setColor(role);
+    return t;
+}
+std::shared_ptr<ButtonWidget> button(const std::string& text, ThemeRole fill, std::function<void()> done) {
+    auto words = std::make_shared<TextWidget>(fbx::xkit::tr(text), textSize(TextRole::Body));
+    words->setColor(fill == ThemeRole::AccentFill ? ThemeRole::OnAccent : fill == ThemeRole::DangerFill ? ThemeRole::OnDanger : ThemeRole::Text);
+    auto b = std::make_shared<ButtonWidget>(words, std::move(done));
+    b->setBackgroundColor(fill);
+    b->setBorderRadius(radius::control);
     b->setPadding(6.0f);
     return b;
 }
@@ -131,10 +143,10 @@ class Calendar {
 public:
     std::shared_ptr<Widget> build() {
         day_ = today();
-        title_ = label("", 15.0f, {0.95f, 0.95f, 0.95f, 1.0f});
+        title_ = label("", textSize(TextRole::Subtitle), ThemeRole::Text);
         title_->setFlexGrow(1.0f);
-        auto prev = button(" " ICON_ARROW_LEFT " ", {0.18f, 0.18f, 0.20f, 1.0f}, [this] { step(-1); });
-        auto next = button(" " ICON_ARROW_RIGHT " ", {0.18f, 0.18f, 0.20f, 1.0f}, [this] { step(1); });
+        auto prev = button(" " ICON_ARROW_LEFT " ", ThemeRole::SurfaceRaised, [this] { step(-1); });
+        auto next = button(" " ICON_ARROW_RIGHT " ", ThemeRole::SurfaceRaised, [this] { step(1); });
         prev->setAccessibilityLabel(fbx::xkit::tr("Previous"));
         next->setAccessibilityLabel(fbx::xkit::tr("Next"));
         auto toolbar = std::make_shared<FlexRow>(Widgets{
@@ -144,25 +156,25 @@ public:
         toolbar->setCrossAxisAlignment(CrossAxisAlignment::Center);
         toolbar->setPadding(6.0f);
         toolbar->setGap(4.0f);
-        toolbar->setBackgroundColor(Color{0.14f, 0.14f, 0.16f, 1.0f});
+        toolbar->setBackgroundColor(ThemeRole::Surface);
         toolbar->setFixedSize(0.0f, 44.0f);   // (no flex-grow: it would take a share of the window's height)
 
-        status_ = label("", 11.0f, {0.55f, 0.8f, 0.55f, 1.0f});
-        auto files = std::make_shared<FlexRow>(Widgets{button("Import .ics…", {0.20f, 0.35f, 0.55f, 1.0f}, [this] { pickToImport(); }),
-                                                       button("Export .ics…", {0.20f, 0.35f, 0.55f, 1.0f}, [this] { exportAll(); }), status_});
+        status_ = label("", textSize(TextRole::Caption), ThemeRole::Success);
+        auto files = std::make_shared<FlexRow>(Widgets{button("Import .ics…", ThemeRole::SurfaceRaised, [this] { pickToImport(); }),
+                                                       button("Export .ics…", ThemeRole::SurfaceRaised, [this] { exportAll(); }), status_});
         files->setCrossAxisAlignment(CrossAxisAlignment::Center);
         files->setPadding(4.0f);
         files->setGap(8.0f);
-        files->setBackgroundColor(Color{0.11f, 0.11f, 0.13f, 1.0f});
+        files->setBackgroundColor(ThemeRole::Background);
         files->setFixedSize(0.0f, 36.0f);
 
         content_ = std::make_shared<FlexColumn>();
         content_->setFlexGrow(1.0f);
         content_->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
-        content_->setBackgroundColor(Color{0.09f, 0.09f, 0.11f, 1.0f});
+        content_->setBackgroundColor(ThemeRole::Background);
         auto root = std::make_shared<FlexColumn>(Widgets{toolbar, std::make_shared<DividerWidget>(1.0f), files, std::make_shared<DividerWidget>(0.5f), content_});
         root->setGap(0.0f);
-        root->setBackgroundColor(Color{0.09f, 0.09f, 0.11f, 1.0f});
+        root->setBackgroundColor(ThemeRole::Background);
         rebuild();
         return root;
     }
@@ -250,12 +262,12 @@ private:
         auto names = std::make_shared<FlexRow>();
         names->setGap(1.0f);
         for (const char* n : kDayAbbr) {
-            auto cell = std::make_shared<FlexColumn>(Widgets{label(n, 11.0f, {0.6f, 0.6f, 0.6f, 1.0f})});
+            auto cell = std::make_shared<FlexColumn>(Widgets{label(n, textSize(TextRole::Caption), ThemeRole::TextSecondary)});
             cell->setCrossAxisAlignment(CrossAxisAlignment::Center);
             cell->setPadding(4.0f);
             names->addChild(column(cell));
         }
-        names->setBackgroundColor(Color{0.13f, 0.13f, 0.15f, 1.0f});
+        names->setBackgroundColor(ThemeRole::Surface);
         content_->addChild(names);
         content_->addChild(std::make_shared<DividerWidget>());
 
@@ -281,14 +293,14 @@ private:
             // Up to three dots, then how many more.
             auto dots = std::make_shared<FlexRow>();
             for (int i = 0; i < std::min(many, 3); ++i)
-                dots->addChild(label("•", 10.0f, i < birthdays ? Color{0.90f, 0.55f, 0.75f, 1.0f} : Color{0.4f, 0.75f, 0.4f, 1.0f}));
-            if (many > 3) dots->addChild(label("+" + std::to_string(many - 3), 9.0f, {0.55f, 0.55f, 0.55f, 1.0f}));
+                dots->addChild(label("•", textSize(TextRole::Caption), i < birthdays ? kBirthday : kEvent));
+            if (many > 3) dots->addChild(label("+" + std::to_string(many - 3), textSize(TextRole::Caption), ThemeRole::TextSecondary));
             auto inside = std::make_shared<FlexColumn>(Widgets{
-                label(std::to_string(day - first + 1), 12.0f, day == now ? Color{0.3f, 0.7f, 1.0f, 1.0f} : Color{0.85f, 0.85f, 0.85f, 1.0f}), dots});
+                label(std::to_string(day - first + 1), textSize(TextRole::Body), day == now ? ThemeRole::AccentText : ThemeRole::Text), dots});
             inside->setPadding(4.0f);
             inside->setFlexGrow(1.0f);
             auto b = std::make_shared<ButtonWidget>(inside, [this, day] { openDay(day); });
-            b->setBackgroundColor(day == now ? Color{0.12f, 0.20f, 0.30f, 1.0f} : Color{0.10f, 0.10f, 0.12f, 1.0f});
+            b->setBackgroundColor(day == now ? ThemeRole::AccentSubtle : ThemeRole::Surface);
             b->setAccessibilityLabel((fbx::xkit::korean() ? std::to_string(d.month) + "월 " + std::to_string(day - first + 1) + "일" : std::string(kMonthNames[d.month]) + " " + std::to_string(day - first + 1))
                                     + (many ? ", " + fbx::xkit::trf(many == 1 ? "{0} event" : "{0} events", {std::to_string(many)}) : ""));
             week->addChild(column(b));
@@ -301,8 +313,8 @@ private:
         int many = 0;
         for (const OnDay& o : events_) if (o.day == day && in(o.event) && ++many == 1) text = personal::cut(o.event.title, 14);
         if (many > 1) text += " +" + std::to_string(many - 1);
-        auto b = std::make_shared<ButtonWidget>(label(text, 10.0f, {0.7f, 0.95f, 0.7f, 1.0f}), [this, day] { openDay(day); });
-        b->setBackgroundColor(many ? Color{0.16f, 0.30f, 0.16f, 1.0f} : Color{0.10f, 0.10f, 0.12f, 1.0f});
+        auto b = std::make_shared<ButtonWidget>(label(text, textSize(TextRole::Caption), ThemeRole::Text), [this, day] { openDay(day); });
+        if (many) b->setBackgroundColor(withAlpha(kEvent, 0.25f)); else b->setBackgroundColor(ThemeRole::Surface);
         return column(b);
     }
 
@@ -311,17 +323,17 @@ private:
         auto names = std::make_shared<FlexRow>(Widgets{std::make_shared<ContainerWidget>(40.0f, 0.0f, nullptr)});
         for (int i = 0; i < 7; ++i) {
             auto l = label(fbx::xkit::korean() ? std::to_string(dateOf(sunday + i).day) + " " + fbx::xkit::tr(kDayAbbr[i]) : std::string(kDayAbbr[i]) + " " + std::to_string(dateOf(sunday + i).day), 11.0f,
-                           sunday + i == today() ? Color{0.3f, 0.7f, 1.0f, 1.0f} : Color{0.7f, 0.7f, 0.7f, 1.0f});
+                           sunday + i == today() ? ThemeRole::AccentText : ThemeRole::TextSecondary);
             names->addChild(column(l));
         }
-        names->setBackgroundColor(Color{0.13f, 0.13f, 0.15f, 1.0f});
+        names->setBackgroundColor(ThemeRole::Surface);
         names->setPadding(4.0f);
         content_->addChild(names);
         content_->addChild(std::make_shared<DividerWidget>());
 
         auto hours = std::make_shared<FlexColumn>();
         const auto line = [&](const std::string& what, const std::function<bool(const Event&)>& in) {
-            auto l = label(what, 10.0f, {0.58f, 0.58f, 0.58f, 1.0f});
+            auto l = label(what, textSize(TextRole::Caption), ThemeRole::TextSecondary);
             l->setFixedSize(40.0f, 0.0f);
             auto row = std::make_shared<FlexRow>(Widgets{l});
             for (int i = 0; i < 7; ++i) {
@@ -351,9 +363,9 @@ private:
             if (o.day != day_) continue;
             any = true;
             const Event& e = o.event;
-            auto when = label(e.all_day ? "All day" : clockText(e.start) + "–" + clockText(e.end), 11.0f, {0.62f, 0.62f, 0.62f, 1.0f});
+            auto when = label(e.all_day ? "All day" : clockText(e.start) + "–" + clockText(e.end), textSize(TextRole::Caption), ThemeRole::TextSecondary);
             when->setFixedSize(90.0f, 0.0f);
-            auto name = label(e.birthday ? ICON_CAKE " " + e.title : e.title, 13.0f, {0.9f, 0.9f, 0.9f, 1.0f});
+            auto name = label(e.birthday ? ICON_CAKE " " + e.title : e.title, textSize(TextRole::Body), ThemeRole::Text);
             name->setFlexGrow(1.0f);
             auto row = std::make_shared<FlexRow>(Widgets{when, name});
             if (!e.birthday) {                             // (that one is changed in Contacts)
@@ -367,15 +379,15 @@ private:
             row->setGap(8.0f);
             auto block = std::make_shared<FlexColumn>(Widgets{row});
             block->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
-            block->setBackgroundColor(e.birthday ? Color{0.24f, 0.14f, 0.20f, 1.0f} : Color{0.14f, 0.22f, 0.14f, 1.0f});
-            block->setBorderRadius(6.0f);
+            block->setBackgroundColor(withAlpha(e.birthday ? kBirthday : kEvent, 0.22f));
+            block->setBorderRadius(radius::control);
             block->setGap(2.0f);
             const auto more = [&](const std::string& text) {
                 std::istringstream lines(text);
                 int n = 0;
                 for (std::string s; std::getline(lines, s);) {
-                    if (++n > 12) { block->addChild(label("  …", 11.0f, {0.55f, 0.70f, 0.55f, 1.0f})); break; }
-                    block->addChild(label("  " + s, 11.0f, {0.55f, 0.70f, 0.55f, 1.0f}));
+                    if (++n > 12) { block->addChild(label("  …", textSize(TextRole::Caption), ThemeRole::TextSecondary)); break; }
+                    block->addChild(label("  " + s, textSize(TextRole::Caption), ThemeRole::TextSecondary));
                 }
             };
             if (!e.place.empty()) more(ICON_PLACE " " + e.place);
@@ -387,7 +399,7 @@ private:
             col->addChild(std::make_shared<Spacer>(0, 4));
         }
         if (!any) {
-            auto none = label(day_ == today() ? "No events today" : "No events on this day", 13.0f, {0.58f, 0.58f, 0.62f, 1.0f});
+            auto none = label(day_ == today() ? "No events today" : "No events on this day", textSize(TextRole::Body), ThemeRole::TextSecondary);
             none->setPadding(16.0f);
             col->addChild(none);
         }
@@ -474,13 +486,13 @@ private:
         col->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
         col->setGap(14.0f);
         col->setPadding(20.0f);
-        col->setBackgroundColor(Color{0.13f, 0.13f, 0.16f, 1.0f});
+        col->setBackgroundColor(ThemeRole::Surface);
         col->setFixedSize(520.0f, 0.0f);
-        col->addChild(label(!old.id ? "New Event" : only ? "Edit Only This One" : old.repeat != Repeat::Never ? "Edit All of Them" : "Edit Event", 16.0f, {0.95f, 0.95f, 0.95f, 1.0f}));
+        col->addChild(label(!old.id ? "New Event" : only ? "Edit Only This One" : old.repeat != Repeat::Never ? "Edit All of Them" : "Edit Event", textSize(TextRole::Subtitle), ThemeRole::Text));
 
         const auto field = [](const std::string& text, const std::shared_ptr<Widget>& what) {
             what->setAccessibilityLabel(fbx::xkit::tr(text));
-            auto c = std::make_shared<FlexColumn>(Widgets{label(text, 12.0f, {0.7f, 0.7f, 0.7f, 1.0f}), what});
+            auto c = std::make_shared<FlexColumn>(Widgets{label(text, textSize(TextRole::Body), ThemeRole::TextSecondary), what});
             c->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
             c->setGap(3.0f);
             return c;
@@ -508,7 +520,7 @@ private:
         f->when = row();
         f->all_day = std::make_shared<SwitchWidget>(old.all_day, [arrange](bool) { arrange(); });
         f->all_day->setAccessibilityLabel(fbx::xkit::tr("All day"));
-        auto all_day = std::make_shared<FlexRow>(Widgets{f->all_day, label("All day", 12.0f, {0.7f, 0.7f, 0.7f, 1.0f})});
+        auto all_day = std::make_shared<FlexRow>(Widgets{f->all_day, label("All day", textSize(TextRole::Body), ThemeRole::TextSecondary)});
         all_day->setCrossAxisAlignment(CrossAxisAlignment::Center);
         all_day->setGap(8.0f);
         col->addChild(all_day);
@@ -538,8 +550,8 @@ private:
         col->addChild(field("Place", f->place));
         f->notes = std::make_shared<MultilineTextInputWidget>(old.notes);
         f->notes->setPadding(8.0f);
-        f->notes->setFontSize(14.0f);
-        f->notes->setBackgroundColor(Color{0.18f, 0.18f, 0.21f, 1.0f});
+        f->notes->setFontSize(textSize(TextRole::Subtitle));
+        f->notes->setBackgroundColor(ThemeRole::Background);
         auto notes = std::make_shared<ScrollViewWidget>(f->notes);
         notes->setFixedSize(0.0f, 96.0f);
         auto notes_col = field("Notes", notes);
@@ -556,9 +568,9 @@ private:
         auto reminder_row = row();
         reminder_row->addChild(field("Reminder", f->reminder));
 
-        f->wrong = label("", 12.0f, {0.95f, 0.55f, 0.45f, 1.0f});
+        f->wrong = label("", textSize(TextRole::Body), ThemeRole::Danger);
         auto save = button(old.id ? "Update" : "Save", kBlue, [this] { saveForm(); });
-        auto cancel = button("Cancel", {0.25f, 0.25f, 0.28f, 1.0f}, [this] { rebuild(); });
+        auto cancel = button("Cancel", ThemeRole::SurfaceRaised, [this] { rebuild(); });
         save->setPadding(8.0f);
         cancel->setPadding(8.0f);
         auto buttons = std::make_shared<FlexRow>(Widgets{save, cancel, f->wrong});
