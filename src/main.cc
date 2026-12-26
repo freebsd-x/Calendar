@@ -176,6 +176,8 @@ public:
         root->setGap(0.0f);
         root->setBackgroundColor(ThemeRole::Background);
         rebuild();
+        // (Said before the window is there: from then on the desktop asks.)
+        XApplication::setOnCloseRequest([this] { leaveForm([] { XApplication::closeWindow(); }); });
         return root;
     }
 
@@ -207,7 +209,8 @@ private:
     enum class View { Month, Week, Day };
 
     // ── Which days ──────────────────────────────────────────────────────────
-    void step(int by) {
+    void step(int by) { leaveForm([this, by] { stepped(by); }); }
+    void stepped(int by) {
         const auto d = dateOf(day_);
         if (view_ == View::Day) day_ += by;
         else if (view_ == View::Week) day_ += 7 * by;
@@ -218,14 +221,17 @@ private:
         rebuild();
         load();
     }
-    void show(View v) {
+    void show(View v) { leaveForm([this, v] { shown(v); }); }
+    void shown(View v) {
         view_ = v;
         rebuild();
         load();
     }
     void openDay(int day) {
-        day_ = day;
-        show(View::Day);
+        leaveForm([this, day] {
+            day_ = day;
+            shown(View::Day);
+        });
     }
 
     // The events of the month shown, and of a week before and after it.
@@ -414,9 +420,11 @@ private:
 
     // ── Writing one ─────────────────────────────────────────────────────────
     void add() {
-        Event e;
-        e.day = day_;
-        showForm(e, day_, false);
+        leaveForm([this] {
+            Event e;
+            e.day = day_;
+            showForm(e, day_, false);
+        });
     }
 
     void edit(const OnDay& o) {
@@ -455,6 +463,15 @@ private:
         std::shared_ptr<Widget> date_col, start_col, end_col, repeat_col, stop_col, until_col;
         std::shared_ptr<TextWidget> wrong;
 
+        std::string as_opened;
+        [[nodiscard]] std::string filled() const {      // all that's in it now
+            std::string s;
+            for (const std::string& t : {title->text(), start->text(), end->text(), place->text(), notes->text()}) s += t + '\x1f';
+            for (const auto& p : {date, until}) if (p) { const Date d = p->value(); s += std::to_string(dayOf(d.year, d.month, d.day)) + ' '; }
+            for (const auto& c : {repeat, stop, reminder}) if (c) s += std::to_string(c->selected()) + ' ';
+            return s + (all_day->value() ? "1" : "0");
+        }
+
         [[nodiscard]] bool special() const { return old.repeat != Repeat::Never && (old.every != 1 || old.weekdays || old.nth); }
         void arrange() const {
             const auto fill = [](const std::shared_ptr<FlexRow>& row, const Widgets& with) {
@@ -470,6 +487,13 @@ private:
             fill(again, w);
         }
     };
+
+    // Before what would put something else in the form's place: what was typed there isn't
+    // dropped without a word.
+    void leaveForm(std::function<void()> then) {
+        if (!writing_ || form_->filled() == form_->as_opened) return then();
+        Dialog::confirm("Discard your changes?", "What you've written will be gone.", "Discard", std::move(then));
+    }
 
     void showForm(const Event& old, int day, bool only) {
         writing_ = true;
@@ -585,6 +609,7 @@ private:
         auto scroll = std::make_shared<ScrollViewWidget>(middle);
         scroll->setFlexGrow(1.0f);
         content_->addChild(scroll);
+        f->as_opened = f->filled();
     }
 
     void saveForm() {
