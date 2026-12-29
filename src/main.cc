@@ -122,6 +122,12 @@ std::shared_ptr<TextWidget> label(const std::string& text, float size, ThemeRole
     t->setColor(role);
     return t;
 }
+// What the user wrote, as they wrote it: an event called "Home" isn't the program's word.
+std::shared_ptr<TextWidget> written(const std::string& text, float size) {
+    auto t = std::make_shared<TextWidget>(text, size);
+    t->setColor(ThemeRole::Text);
+    return t;
+}
 std::shared_ptr<ButtonWidget> button(const std::string& text, ThemeRole fill, std::function<void()> done) {
     auto words = std::make_shared<TextWidget>(fbx::xkit::tr(text), textSize(TextRole::Body));
     words->setColor(fill == ThemeRole::AccentFill ? ThemeRole::OnAccent : fill == ThemeRole::DangerFill ? ThemeRole::OnDanger : ThemeRole::Text);
@@ -319,7 +325,7 @@ private:
         int many = 0;
         for (const OnDay& o : events_) if (o.day == day && in(o.event) && ++many == 1) text = personal::cut(o.event.title, 14);
         if (many > 1) text += " +" + std::to_string(many - 1);
-        auto b = std::make_shared<ButtonWidget>(label(text, textSize(TextRole::Caption), ThemeRole::Text), [this, day] { openDay(day); });
+        auto b = std::make_shared<ButtonWidget>(written(text, textSize(TextRole::Caption)), [this, day] { openDay(day); });
         if (many) b->setBackgroundColor(withAlpha(kEvent, 0.25f)); else b->setBackgroundColor(ThemeRole::Surface);
         return column(b);
     }
@@ -371,7 +377,7 @@ private:
             const Event& e = o.event;
             auto when = label(e.all_day ? "All day" : clockText(e.start) + "–" + clockText(e.end), textSize(TextRole::Caption), ThemeRole::TextSecondary);
             when->setFixedSize(90.0f, 0.0f);
-            auto name = label(e.birthday ? ICON_CAKE " " + e.title : e.title, textSize(TextRole::Body), ThemeRole::Text);
+            auto name = written(e.birthday ? ICON_CAKE " " + e.title : e.title, textSize(TextRole::Body));
             name->setFlexGrow(1.0f);
             auto row = std::make_shared<FlexRow>(Widgets{when, name});
             if (!e.birthday) {                             // (that one is changed in Contacts)
@@ -453,6 +459,7 @@ private:
         Event old;
         int   day = 0;
         bool  only = false;              // one day of a series: an event of its own
+        bool  saving = false;            // asked for: pressed twice, it isn't two events
         std::shared_ptr<TextInputWidget> title, start, end, place;
         std::shared_ptr<MultilineTextInputWidget> notes;
         std::shared_ptr<DatePickerWidget> date, until;
@@ -558,7 +565,7 @@ private:
                 Event rule = old;
                 rule.until = kNoDay;
                 way = static_cast<int>(ways.size());
-                ways.push_back(personal::repeatText(rule));
+                ways.push_back(repeatShown(rule));
             }
             const bool ends = old.repeat != Repeat::Never && old.until != kNoDay;
             f->repeat = std::make_shared<DropdownWidget>(ways, way, [arrange](int) { arrange(); });
@@ -614,6 +621,7 @@ private:
 
     void saveForm() {
         const auto f = form_;
+        if (f->saving) return;
         const auto dayIn = [](const std::shared_ptr<DatePickerWidget>& p) { const Date d = p->value(); return dayOf(d.year, d.month, d.day); };
         Event e = f->old;
         e.title = f->title->text();
@@ -639,8 +647,10 @@ private:
             e.until = e.repeat != Repeat::Never && f->stop->selected() == 1 ? dayIn(f->until) : kNoDay;
             if (e.until != kNoDay && e.until < e.day) return f->wrong->setText(fbx::xkit::tr("The last day is before the first."));
         }
+        f->saving = true;
         callWithText<CalendarSaved>(kService, e.id ? CalendarOpcode::UpdateEvent : CalendarOpcode::AddEvent, CalendarChange{e.id, f->only ? 1u : 0u, f->day, {}},
                                     personal::writeAll<Event>({e}), [this, f, day = e.day](const CalendarSaved& r, const std::string&) {
+            f->saving = false;
             if (!r.ok_) return f->wrong->setText(fbx::xkit::tr(r.id_ ? "Couldn't be saved. Is the disk full?" : "This event was deleted meanwhile."));
             if (form_ != f || !writing_) return;
             day_ = day;
