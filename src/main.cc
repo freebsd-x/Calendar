@@ -9,6 +9,7 @@
 // keeps the events (com.freebsdx.Calendar) and gives the reminders, whether this is open or not.
 
 #include "xkit/widget.h"
+#include "xkit/clock_text.h"
 #include "xkit/application.h"
 #include "xkit/dialog.h"
 #include "xkit/file_dialog.h"
@@ -66,20 +67,13 @@ int today() {
 }
 
 std::string clockText(int minutes) {
-    char b[8];
-    std::snprintf(b, sizeof(b), "%02d:%02d", minutes / 60 % 24, minutes % 60);
-    return b;
+    return fbx::xkit::clockText(minutes, XApplication::hour12());
 }
-// "09:30", "9 30" or just "9"; false if it's none.
-bool readClock(std::string t, int& minutes) {
-    std::replace(t.begin(), t.end(), ':', ' ');
-    std::istringstream in(t);
-    int h = 0, m = 0;
-    if (!(in >> h)) return false;
-    if (in >> std::ws; !in.eof() && !(in >> m)) return false;
-    if (in >> std::ws; !in.eof()) return false;
-    minutes = h * 60 + m;
-    return h >= 0 && h < 24 && m >= 0 && m < 60;
+// "09:30", "9 30", "2:30 PM" or just "9"; false if it's none.
+bool readClock(const std::string& t, int& minutes) {
+    const auto read = fbx::xkit::clockFrom(t);
+    if (read) minutes = *read;
+    return read.has_value();
 }
 // (-1: as it starts)
 std::string reminderText(int minutes) {
@@ -381,7 +375,7 @@ private:
             any = true;
             const Event& e = o.event;
             auto when = label(e.all_day ? "All day" : clockText(e.start) + "–" + clockText(e.end), textSize(TextRole::Caption), ThemeRole::TextSecondary);
-            when->setFixedSize(90.0f, 0.0f);
+            when->setFixedSize(XApplication::hour12() ? 124.0f : 90.0f, 0.0f);
             auto name = written(e.birthday ? ICON_CAKE " " + titleOf(e) : e.title, textSize(TextRole::Body));
             name->setFlexGrow(1.0f);
             auto row = std::make_shared<FlexRow>(Widgets{when, name});
