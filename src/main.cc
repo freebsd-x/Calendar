@@ -128,6 +128,11 @@ std::shared_ptr<TextWidget> written(const std::string& text, float size) {
     t->setColor(ThemeRole::Text);
     return t;
 }
+// (Whose birthday it is comes in English.)
+std::string titleOf(const Event& e) {
+    static constexpr std::string_view kIts = "'s birthday";
+    return e.birthday && e.title.ends_with(kIts) ? fbx::xkit::trf("{0}'s birthday", {e.title.substr(0, e.title.size() - kIts.size())}) : e.title;
+}
 std::shared_ptr<ButtonWidget> button(const std::string& text, ThemeRole fill, std::function<void()> done) {
     auto words = std::make_shared<TextWidget>(fbx::xkit::tr(text), textSize(TextRole::Body));
     words->setColor(fill == ThemeRole::AccentFill ? ThemeRole::OnAccent : fill == ThemeRole::DangerFill ? ThemeRole::OnDanger : ThemeRole::Text);
@@ -323,7 +328,7 @@ private:
     std::shared_ptr<ButtonWidget> weekCell(int day, const std::function<bool(const Event&)>& in) {
         std::string text;
         int many = 0;
-        for (const OnDay& o : events_) if (o.day == day && in(o.event) && ++many == 1) text = personal::cut(o.event.title, 14);
+        for (const OnDay& o : events_) if (o.day == day && in(o.event) && ++many == 1) text = personal::cut(titleOf(o.event), 14);
         if (many > 1) text += " +" + std::to_string(many - 1);
         auto b = std::make_shared<ButtonWidget>(written(text, textSize(TextRole::Caption)), [this, day] { openDay(day); });
         if (many) b->setBackgroundColor(withAlpha(kEvent, 0.25f)); else b->setBackgroundColor(ThemeRole::Surface);
@@ -377,7 +382,7 @@ private:
             const Event& e = o.event;
             auto when = label(e.all_day ? "All day" : clockText(e.start) + "–" + clockText(e.end), textSize(TextRole::Caption), ThemeRole::TextSecondary);
             when->setFixedSize(90.0f, 0.0f);
-            auto name = written(e.birthday ? ICON_CAKE " " + e.title : e.title, textSize(TextRole::Body));
+            auto name = written(e.birthday ? ICON_CAKE " " + titleOf(e) : e.title, textSize(TextRole::Body));
             name->setFlexGrow(1.0f);
             auto row = std::make_shared<FlexRow>(Widgets{when, name});
             if (!e.birthday) {                             // (that one is changed in Contacts)
