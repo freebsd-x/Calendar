@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <strings.h>
 #include <ctime>
 #include <functional>
 #include <memory>
@@ -188,7 +189,8 @@ public:
 
     void start(XBusClient& xbus, const std::string& what) {
         XApplication::setTitle(fbx::xkit::tr("Calendar"));
-        const auto show = [this](const std::string& w) {            // "event:12@2026-12-16": that day
+        const auto show = [this](const std::string& w) {            // "event:12@2026-12-16": that day; or a calendar file
+            if (w.starts_with('/')) return offer(w);
             const size_t at = w.find('@');
             const int day = w.starts_with("event:") && at != std::string::npos ? personal::dayFrom(std::string_view(w).substr(at + 1)) : kNoDay;
             if (day == kNoDay) return;
@@ -204,7 +206,7 @@ public:
         XApplication::setOnDrop("text/uri-list", [this](float, float, const std::string& uri) {
             std::string path = uri.substr(0, uri.find_first_of("\r\n"));
             if (path.starts_with("file://")) path = path.substr(7);
-            if (path.ends_with(".ics")) import(XApplication::takeDroppedFile(), path);
+            if (isIcs(path)) import(XApplication::takeDroppedFile(), path);
             else status_->setText(fbx::xkit::tr("Drop a calendar file (.ics) here."));
         });
         load();
@@ -659,6 +661,13 @@ private:
     }
 
     // ── Calendar files ──────────────────────────────────────────────────────
+    static bool isIcs(const std::string& path) { return path.size() > 4 && ::strcasecmp(path.c_str() + path.size() - 4, ".ics") == 0; }
+    // One opened in Files, say: its events are added once that's wanted.
+    void offer(const std::string& path) {
+        if (path.size() >= sizeof(CalendarImportRequest{}.path_)) return status_->setText(fbx::xkit::tr("Couldn't open that file."));
+        Dialog::show(fbx::xkit::trf("Add the events in “{0}”?", {path.substr(path.rfind('/') + 1)}), fbx::xkit::tr("They're added to your calendar."),
+                     {{fbx::xkit::tr("Add"), [this, path] { import({}, path); }}, {fbx::xkit::tr("Cancel"), nullptr}});
+    }
     void pickToImport() {
         auto* bus = XApplication::getBus();
         if (!bus) return;
