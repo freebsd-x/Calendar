@@ -209,6 +209,14 @@ public:
             if (isIcs(path)) import(XApplication::takeDroppedFile(), path);
             else status_->setText(fbx::xkit::tr("Drop a calendar file (.ics) here."));
         });
+        // Past midnight the new day is today, and shown if the old one was.
+        XApplication::setOnFrame([this] {
+            const int now = today();
+            if (now == drawn_ || writing_) return;
+            if (day_ == drawn_) day_ = now;
+            rebuild();
+            load();
+        });
         load();
     }
 
@@ -262,6 +270,7 @@ private:
     // ── The views ───────────────────────────────────────────────────────────
     void rebuild() {
         writing_ = false;
+        drawn_ = today();
         const auto d = dateOf(day_);
         title_->setText(fbx::xkit::korean() ? std::to_string(d.year) + "년 " + std::to_string(d.month) + "월" + (view_ == View::Day ? " " + std::to_string(d.day) + "일" : "")
                                              : std::string(kMonthNames[d.month]) + " " + (view_ == View::Day ? std::to_string(d.day) + ", " : "") + std::to_string(d.year));
@@ -707,6 +716,7 @@ private:
 
     View view_ = View::Month;
     int  day_ = 0;                         // the one shown, or in the month or week shown
+    int  drawn_ = 0;                       // today, when it was last drawn
     std::vector<OnDay> events_;
     bool writing_ = false;                 // the form is there: not to be replaced
     std::shared_ptr<Form> form_;
